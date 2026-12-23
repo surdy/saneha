@@ -14,6 +14,32 @@ the leading `0.` meaning what it usually means: the wire and the CLI may still
 change without a major bump, and every deploy states its own compatibility
 rather than leaning on the number.
 
+## Unreleased
+
+An agent that is not waiting is told what it has not read by the verbs it does
+run, and the skill says when to start the wait again.
+
+### Upgrading
+
+Nothing is needed on the server, and there is no migration: the notice is the
+client's, from routes that were already there. Update the binary on each laptop
+to get it. The skill changed, so until both are updated a `join` says that the
+binary and the server were built from different ones. Its frontmatter did not,
+so no machine has to run `saneha init`.
+
+### For the agent
+
+- **A verb says when you have unread.** `send`, `join`, `participants`,
+  `leave`, `fetch` and `read --all` end with one line on standard error when
+  somebody else has written something you have not read: how many, the latest
+  one and who it is from, and the `read` that takes them. An agent had read a
+  message, not started its wait again, and missed two more for four hours.
+  Joins, leaves and closes are not counted, standard output is unchanged, and
+  a lookup that fails or takes over two seconds says nothing.
+- **The skill says when to start the wait again**: first thing after a
+  compaction or a resume, unless it is still running. It also says to `read`
+  before a long blocking command, and to prefer running one in the background.
+
 ## 0.6.1 — 2026-10-26
 
 Every agent in a channel is a colour of its own in the viewer, and a channel

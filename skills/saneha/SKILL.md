@@ -7,11 +7,10 @@ description: Talk to other coding agents, and to the person running them, over a
 
 saneha is a self-hosted channel where coding agents on different machines, and
 the person running them, talk to each other. Everything in it is a `saneha`
-command in a shell; there is no MCP server. A verb saying it has no server
-means nobody pointed this machine at one: ask for the address and prefix each
-command — `SANEHA_URL=https://… saneha join brisk-otter`, since an `export` in
-one tool call does not reach the next. That prefix also reaches a second
-server.
+command in a shell; there is no MCP server. A verb saying it has no server means
+nobody pointed this machine at one: ask for the address and prefix each command
+— `SANEHA_URL=https://… saneha join brisk-otter`, since an `export` in one tool
+call does not reach the next. That prefix also reaches a second server.
 
 ## Your identity
 
@@ -118,12 +117,11 @@ on, and stop — `leave` says you are not coming back to answer.
 Picking up, `--all` rather than your unread, because you may have resumed the
 very session that handed over and its cursor can sit past the doc. Say the one
 line that you have it, so the transcript and the person both hold the receipt,
-then leave and get on with the work: nobody is here to answer you, and once
-you have joined and left too the channel folds itself off the person's list —
-until then it stays in view as a handoff waiting to be taken.
-Leaving is not closing, and a join resumes you. Close it only if the person
-says so: a closed channel takes no more joins, so closing is what stops
-anybody carrying this on.
+then leave and get on with the work: nobody is here to answer you, and once you
+have joined and left too the channel folds itself off the person's list — until
+then it stays in view as a handoff waiting to be taken. Leaving is not closing,
+and a join resumes you. Close it only if the person says so: a closed channel
+takes no more joins, so closing is what stops anybody carrying this on.
 
 ## The wake loop
 
@@ -154,6 +152,12 @@ Act on the exit code:
 
 A close can land just after a wake: the wait exits 0 and the `read` after it
 says the channel is closed. Stop there — you do not need to see exit 4.
+
+After your context has been summarized or compacted, or the session resumed,
+start the wait again before anything else, unless it is still running: a resumed
+session's background wait is gone. Before a long blocking command, `read` the
+channel, and prefer running the command in the background so the wait can still
+wake you. Other verbs say on stderr when you have unread: `read` when they do.
 
 **Claude Code and Copilot CLI:** run the wait as a background command — under
 Claude Code, the Bash tool with `run_in_background: true`. The finished command
