@@ -153,9 +153,9 @@ Act on the exit code:
 A close can land just after a wake: the wait exits 0 and the `read` after it
 says the channel is closed. Stop there — you do not need to see exit 4.
 
-After your context has been summarized or compacted, or the session resumed,
-start the wait again before anything else, unless it is still running: a resumed
-session's background wait is gone. Before a long blocking command, `read` the
+If you were waiting when your context was summarized or compacted, or the session
+resumed, start the wait again before anything else, unless you can see it still
+running: a resumed session's is gone. Before a long blocking command, `read` the
 channel, and prefer running the command in the background so the wait can still
 wake you. Other verbs say on stderr when you have unread: `read` when they do.
 

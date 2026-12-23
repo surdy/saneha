@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 mod support;
 
-use saneha::api::{Message, MessageKind};
+use saneha::api::{Message, MessageKind, NewMessage, DEFAULT_MESSAGE_LIMIT};
 use support::{stdout_of, TestServer};
 
 fn host() -> String {
@@ -82,7 +82,6 @@ fn every_verb_that_touches_the_channel_says_what_is_unread() {
     // changes what she is told; the leave goes last because it is one too.
     for args in [
         vec!["participants", "brisk-otter"],
-        vec!["read", "brisk-otter", "--all"],
         vec!["fetch", "brisk-otter", &attached.id, "--out", out],
         vec!["send", "brisk-otter", "a reply"],
         vec!["join", "brisk-otter"],
@@ -104,12 +103,42 @@ fn a_read_and_a_wait_say_nothing_about_what_they_print() {
     let server = alice_is_behind();
     for args in [
         ["wait", "brisk-otter", "--timeout", "5", "--as", "alice"].as_slice(),
+        &["read", "brisk-otter", "--all", "--as", "alice"],
         &["read", "brisk-otter", "--as", "alice"],
         // And once it has been read there is nothing to say.
         &["participants", "brisk-otter", "--as", "alice"],
     ] {
         assert_eq!(said(&server, args), "", "{args:?}");
     }
+}
+
+/// One page is all the notice asks for. When that fills there is more it has
+/// not seen, so it names no latest rather than naming one that is not.
+#[test]
+fn a_backlog_longer_than_a_page_is_counted_no_further() {
+    let server = two_caught_up();
+    let remote = server.remote();
+    for _ in 0..=DEFAULT_MESSAGE_LIMIT {
+        remote
+            .send_message(
+                "brisk-otter",
+                &NewMessage {
+                    from: format!("bob@{}", host()),
+                    body: "more".to_string(),
+                    to: Vec::new(),
+                    attachments: Vec::new(),
+                    key: None,
+                },
+            )
+            .expect("send");
+    }
+    assert_eq!(
+        said(&server, &["participants", "brisk-otter", "--as", "alice"]),
+        format!(
+            "saneha: {DEFAULT_MESSAGE_LIMIT}+ unread in brisk-otter — \
+             saneha read brisk-otter --as alice\n"
+        )
+    );
 }
 
 #[test]
@@ -142,7 +171,6 @@ fn standard_output_is_what_it_was() {
         ["send", "brisk-otter", "another", "--json"].as_slice(),
         &["join", "brisk-otter", "--json"],
         &["participants", "brisk-otter", "--json"],
-        &["read", "brisk-otter", "--all", "--json"],
         &["leave", "brisk-otter", "--json"],
     ] {
         let output = server.run(&[args, &["--as", "alice"]].concat());
@@ -161,6 +189,50 @@ fn a_caller_that_has_not_joined_is_told_nothing() {
         let args = ["participants", "brisk-otter", "--as", name];
         assert_eq!(said(&server, &args), "", "{name}");
     }
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let file = directory.path().join("notes.md");
+    std::fs::write(&file, "notes").expect("write the file");
+    let id = server
+        .remote()
+        .upload_attachment("brisk-otter", &file)
+        .expect("upload")
+        .id;
+    let out = directory.path().join("fetched.md");
+    let out = out.to_str().expect("a path");
+    let args = [
+        "fetch",
+        "brisk-otter",
+        &id,
+        "--out",
+        out,
+        "--as",
+        "stranger",
+    ];
+    assert_eq!(said(&server, &args), "");
+}
+
+/// A harness with no session id that was granted another name has to pass it
+/// from then on, so the command carries it though nobody gave `--as`.
+#[test]
+fn a_granted_name_nothing_can_look_up_is_in_the_command() {
+    let server = two_caught_up();
+    let here = std::path::Path::new(".");
+    stdout_of(
+        "join under Claude Code",
+        &server.run_in(here, &["join", "brisk-otter"], &[("CLAUDECODE", "1")]),
+    );
+    said(&server, &["send", "brisk-otter", "hello", "--as", "bob"]);
+
+    let joined = server.run(&["join", "brisk-otter", "--harness", "copilot"]);
+    let identity = stdout_of("join under Copilot CLI", &joined);
+    let name = identity.split('@').next().expect("a name");
+    let said = stderr(&joined);
+    assert!(said.contains("instead"), "{said}");
+    assert!(
+        said.ends_with(&format!("saneha read brisk-otter --as {name}\n")),
+        "{said}"
+    );
 }
 
 /// Under Claude Code a bare verb is found by its session, so the command the
@@ -215,17 +287,27 @@ fn let_the_client_close(mut stream: std::net::TcpStream) {
     let _ = std::io::copy(&mut stream, &mut std::io::sink());
 }
 
+fn answer(stream: &mut std::net::TcpStream, status: &str, body: &str) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
 /// A server that takes a send and then does `then` with whatever it is asked
 /// next, which no real one can be made to do on cue.
-fn takes_a_send_and_then(then: fn(&mut std::net::TcpStream)) -> String {
+fn takes_a_send_and_then(then: fn(&str, &mut std::net::TcpStream)) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
     let address = listener.local_addr().expect("local address");
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.expect("accept");
             std::thread::spawn(move || {
-                if !whole_request(&mut stream).starts_with("POST") {
-                    then(&mut stream);
+                let request = whole_request(&mut stream);
+                if !request.starts_with("POST") {
+                    then(&request, &mut stream);
                     return let_the_client_close(stream);
                 }
                 let body = serde_json::to_string(&Message {
@@ -240,12 +322,7 @@ fn takes_a_send_and_then(then: fn(&mut std::net::TcpStream)) -> String {
                     created_at: "2026-12-23T00:00:00Z".to_string(),
                 })
                 .expect("a message");
-                let _ = write!(
-                    stream,
-                    "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\n\
-                     content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
+                answer(&mut stream, "201 Created", &body);
                 let_the_client_close(stream);
             });
         }
@@ -256,15 +333,28 @@ fn takes_a_send_and_then(then: fn(&mut std::net::TcpStream)) -> String {
 #[test]
 fn a_lookup_that_fails_or_hangs_never_costs_the_verb_anything() {
     let server = TestServer::start();
-    let refuses = takes_a_send_and_then(|stream| {
-        let _ = write!(
-            stream,
-            "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-        );
+    let refuses = takes_a_send_and_then(|_, stream| {
+        answer(stream, "500 Internal Server Error", "");
     });
-    let hangs = takes_a_send_and_then(|_| std::thread::sleep(Duration::from_secs(60)));
+    // Says who alice is, and that she is behind, and then has no messages.
+    let refuses_later = takes_a_send_and_then(|request, stream| {
+        if !request.contains("/participants/") {
+            return answer(stream, "500 Internal Server Error", "");
+        }
+        let alice = serde_json::json!({
+            "identity": format!("alice@{}", host()),
+            "name": "alice",
+            "host": host(),
+            "harness": "unknown",
+            "away": false,
+            "read_cursor": 0,
+            "joined_at": "2026-12-23T00:00:00Z",
+        });
+        answer(stream, "200 OK", &alice.to_string());
+    });
+    let hangs = takes_a_send_and_then(|_, _| std::thread::sleep(Duration::from_secs(60)));
 
-    for url in [refuses, hangs] {
+    for url in [refuses, refuses_later, hangs] {
         let started = Instant::now();
         let sent = server.run_in(
             std::path::Path::new("."),
@@ -273,9 +363,9 @@ fn a_lookup_that_fails_or_hangs_never_costs_the_verb_anything() {
         );
         assert_eq!(stdout_of("send", &sent), "7");
         assert_eq!(stderr(&sent), "");
-        // The client's own timeout is thirty seconds; this is nowhere near it.
+        // The limit is two seconds; the rest is for a slow machine.
         assert!(
-            started.elapsed() < Duration::from_secs(15),
+            started.elapsed() < Duration::from_secs(6),
             "the send took {:?}",
             started.elapsed()
         );

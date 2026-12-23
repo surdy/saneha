@@ -11,7 +11,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::api::{
     Channel, ChannelCounts, ChannelState, JoinRequest, Left, Message, MessageKind, NewMessage,
-    Participant, ParticipantList, DEFAULT_WAIT_TIMEOUT, MAX_HOLD,
+    Participant, ParticipantList, DEFAULT_MESSAGE_LIMIT, DEFAULT_WAIT_TIMEOUT, MAX_HOLD,
 };
 use crate::client::{JoinAnswer, Remote, Waiting, URL_ENV};
 use crate::config;
@@ -1048,12 +1048,6 @@ fn read(args: ReadArgs, me: &IdentityArgs) -> Result<()> {
             remote.set_read_cursor(&args.channel, &identity, last)?;
         }
     }
-    if args.all {
-        // The whole transcript is already here, so nothing more is asked.
-        if let Some(line) = unread_line(&args.channel, &caller, me, &messages) {
-            warn(&line);
-        }
-    }
     Ok(())
 }
 
@@ -1737,6 +1731,9 @@ const UNREAD_BUDGET: Duration = Duration::from_secs(2);
 /// say. Every failure is silence, and the asking happens on a thread of its
 /// own so that a slow server costs [`UNREAD_BUDGET`] and not the client's
 /// timeout: the verb worked, and nothing here may change that.
+///
+/// One page of messages is all it asks for, however far behind the caller is:
+/// paging through the rest would be slowest exactly when there is most to say.
 fn say_if_unread(
     remote: &Remote,
     channel: &str,
@@ -1747,8 +1744,10 @@ fn say_if_unread(
     let (remote, channel) = (remote.clone(), channel.to_string());
     let asking = std::thread::Builder::new().spawn(move || {
         let line = look(&remote).and_then(|me| {
-            let messages = remote.messages_after(&channel, me.read_cursor).ok()?;
-            unread_line(&channel, &caller, &me, &messages)
+            let page = remote
+                .messages(&channel, me.read_cursor, DEFAULT_MESSAGE_LIMIT)
+                .ok()?;
+            unread_line(&channel, &caller, &me, &page)
         });
         let _ = tell.send(line);
     });
@@ -1774,23 +1773,36 @@ fn own_row(channel: &str, caller: &Caller, participants: &[Participant]) -> Opti
 /// anybody else wrote. Joins, leaves and closes are unread like any message,
 /// but nobody is waiting on an answer to one, so they are not counted.
 ///
+/// `page` is the first page after the read cursor. A full one does not say
+/// what is after it, so neither the count nor the latest message is known, and
+/// the line says `500+` and names no latest. It says so whoever wrote that
+/// page, because what is past it may be from somebody else.
+///
 /// The command it ends in is one that reads as `me`: it carries `--as` unless
 /// a bare `saneha read` would find this participant by itself (ADR-0010).
 fn unread_line(
     channel: &str,
     caller: &Caller,
     me: &Participant,
-    messages: &[Message],
+    page: &[Message],
 ) -> Option<String> {
-    let unread: Vec<&Message> = messages
-        .iter()
-        .filter(|message| {
-            message.id > me.read_cursor
-                && message.kind == MessageKind::Message
-                && !message.written_by(&me.identity)
-        })
-        .collect();
-    let latest = unread.last()?;
+    let what = if page.len() >= DEFAULT_MESSAGE_LIMIT {
+        format!("{DEFAULT_MESSAGE_LIMIT}+ unread in {channel}")
+    } else {
+        let unread: Vec<&Message> = page
+            .iter()
+            .filter(|message| {
+                message.kind == MessageKind::Message && !message.written_by(&me.identity)
+            })
+            .collect();
+        let latest = unread.last()?;
+        format!(
+            "{} unread in {channel}, latest #{} from {}",
+            unread.len(),
+            latest.id,
+            latest.from.as_deref().unwrap_or("unknown"),
+        )
+    };
     let found_bare =
         !caller.name_given && (looks_itself_up(caller) || caller.identity() == me.identity);
     let named = if found_bare {
@@ -1798,12 +1810,7 @@ fn unread_line(
     } else {
         format!(" --as {}", me.name)
     };
-    Some(format!(
-        "{} unread in {channel}, latest #{} from {} — saneha read {channel}{named}",
-        unread.len(),
-        latest.id,
-        latest.from.as_deref().unwrap_or("unknown"),
-    ))
+    Some(format!("{what} — saneha read {channel}{named}"))
 }
 
 /// The `list` output: aligned columns, purpose last so it can run long.

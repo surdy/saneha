@@ -175,10 +175,11 @@ fn the_skill_says_what_a_harness_needs_to_find_and_follow_it() {
     // What stops an agent going deaf: a wait nobody started again, and a long
     // command nothing can interrupt.
     for said in [
-        "summarized or compacted, or the session resumed",
+        "If you were waiting when your context was summarized or compacted",
         "start the wait again before anything else",
-        // Compaction does not end a background wait, and two is one too many.
-        "unless it is still running",
+        // Compaction does not end a background wait, but an agent that cannot
+        // tell starts one: a double wake is cheap and a missing wait is not.
+        "unless you can see it still",
         "Before a long blocking command, `read`",
         "say on stderr when you have unread",
     ] {

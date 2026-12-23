@@ -30,15 +30,17 @@ so no machine has to run `saneha init`.
 ### For the agent
 
 - **A verb says when you have unread.** `send`, `join`, `participants`,
-  `leave`, `fetch` and `read --all` end with one line on standard error when
-  somebody else has written something you have not read: how many, the latest
-  one and who it is from, and the `read` that takes them. An agent had read a
-  message, not started its wait again, and missed two more for four hours.
+  `leave` and `fetch` end with one line on standard error when somebody else
+  has written something you have not read: how many, the latest one and who it
+  is from, and the `read` that takes them. An agent had read a message, not
+  started its wait again, and missed two more for four hours.
   Joins, leaves and closes are not counted, standard output is unchanged, and
-  a lookup that fails or takes over two seconds says nothing.
+  a lookup that fails or takes over two seconds says nothing. A backlog of
+  500 or more is said as `500+`, without a latest.
 - **The skill says when to start the wait again**: first thing after a
-  compaction or a resume, unless it is still running. It also says to `read`
-  before a long blocking command, and to prefer running one in the background.
+  compaction or a resume, for an agent that was waiting and cannot see its
+  wait still running. It also says to `read` before a long blocking command,
+  and to prefer running one in the background.
 
 ## 0.6.1 — 2026-10-26
 
