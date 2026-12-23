@@ -384,15 +384,20 @@ pub struct InitArgs {
     #[arg(long, value_name = "URL")]
     pub url: Option<String>,
 
-    /// Also add two hooks to Claude Code's user settings, so that it tells an
+    /// Also add hooks to Claude Code's user settings, so that it tells an
     /// agent about unread messages by itself
     ///
     /// Opt-in while the idle wake is unproven; docs/hook-spike.md is how to
     /// prove it. Other settings and other hooks are left as they are, and a
-    /// file that is not valid JSON is refused. To undo it, delete the two
-    /// entries that run `saneha hook`.
+    /// file that is not valid JSON is refused. `--no-hooks` undoes it.
     #[arg(long)]
     pub hooks: bool,
+
+    /// Take those hooks out again, and nothing else
+    ///
+    /// Only entries that run `saneha hook` and do nothing besides are removed.
+    #[arg(long, conflicts_with = "hooks")]
+    pub no_hooks: bool,
 
     /// Say what would happen and write nothing
     #[arg(long)]
@@ -417,7 +422,7 @@ pub struct HookArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum HookVerb {
-    /// PostToolUse: print a notice for the model when something new is unread
+    /// PostToolUse and PostToolUseFailure: print a notice for the model when something new is unread
     Check,
     /// Stop, with asyncRewake: hold until something new is unread, then exit 2
     Wait(HookWaitArgs),
@@ -446,8 +451,18 @@ pub struct HookWaitArgs {
 }
 
 /// Parses the command line and runs it.
+///
+/// A usage error is exit 2 everywhere but under `hook`, where 2 is what wakes
+/// a session: there it is 1, which a harness reports and carries on from.
 pub fn run() -> Result<ExitCode> {
-    execute(Cli::parse())
+    match Cli::try_parse() {
+        Ok(cli) => execute(cli),
+        Err(err) if err.use_stderr() && std::env::args_os().nth(1) == Some("hook".into()) => {
+            let _ = err.print();
+            Ok(ExitCode::FAILURE)
+        }
+        Err(err) => err.exit(),
+    }
 }
 
 /// Runs an already-parsed command line.
@@ -507,7 +522,7 @@ fn init(args: InitArgs) -> Result<()> {
     // error rather than a line lost under the list of pointers that did land.
     let saved = save_url(args.url.as_deref(), args.dry_run)?;
 
-    let hooks = install_hooks(&home, args.hooks, args.dry_run)?;
+    let hooks = change_hooks(&home, &args)?;
 
     if args.json {
         let answer = serde_json::json!({"skills": outcomes, "url": saved, "hooks": hooks});
@@ -519,12 +534,19 @@ fn init(args: InitArgs) -> Result<()> {
         say(&format!("{} {}", saved.action, saved.path.display()))?;
     }
     if let Some(hooks) = &hooks {
+        let running = hooks
+            .command
+            .as_ref()
+            .map(|command| format!("  (running {command})"));
         say(&format!(
-            "hooks {}{}  {}  (running {})",
+            "hooks {}{}  {}{}",
             if args.dry_run { "dry run: " } else { "" },
-            hooks.action.word(),
+            match (hooks.action, &running) {
+                (skill::Action::UpToDate, None) => "not installed",
+                (action, _) => action.word(),
+            },
             hooks.path.display(),
-            hooks.command
+            running.unwrap_or_default()
         ))?;
     }
 
@@ -564,23 +586,31 @@ fn init(args: InitArgs) -> Result<()> {
     failures(&outcomes)
 }
 
-/// Adds the two hooks when they were asked for, and only then (ADR-0013).
+/// Adds the hooks or takes them out, when either was asked for, and only then
+/// (ADR-0013).
 ///
 /// They run this very binary by its full path, because a harness's `PATH` is
 /// not a shell's and a hook that cannot be found is one nobody hears from.
-fn install_hooks(
-    home: &std::path::Path,
-    wanted: bool,
-    dry_run: bool,
-) -> Result<Option<settings::Installed>> {
-    if !wanted {
+fn change_hooks(home: &std::path::Path, args: &InitArgs) -> Result<Option<settings::Installed>> {
+    let path = settings::path(home);
+    if args.no_hooks {
+        return settings::remove(&path, args.dry_run).map(Some);
+    }
+    if !args.hooks {
         return Ok(None);
     }
     let binary = std::env::current_exe().context("could not work out where this binary is")?;
-    let binary = binary
+    let command = binary
         .to_str()
         .ok_or_else(|| anyhow!("{} cannot be written in JSON", binary.display()))?;
-    settings::install(&settings::path(home), binary, dry_run).map(Some)
+    let installed = settings::install(&path, command, args.dry_run)?;
+    if settings::is_a_build(&binary) {
+        warn(&format!(
+            "the hooks run {command}, which is a Cargo build: the next build there changes what \
+             every session runs. Install the binary and run `init --hooks` with that one"
+        ));
+    }
+    Ok(Some(installed))
 }
 
 /// The exit code an install earns: an error naming how many did not land, so

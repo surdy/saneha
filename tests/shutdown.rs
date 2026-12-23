@@ -248,6 +248,85 @@ fn a_held_transcript_poll_does_not_stall_the_stop() {
     );
 }
 
+/// Nor may a session's held request, which a hook keeps open for a day at a
+/// time and which is on several channels at once rather than one.
+#[test]
+fn a_held_session_request_does_not_stall_the_stop() {
+    let database = tempfile::tempdir().expect("temporary directory");
+    let mut server = Command::new(env!("CARGO_BIN_EXE_saneha"))
+        .args(["serve", "--bind", "127.0.0.1:0", "--db"])
+        .arg(database.path().join("saneha.db"))
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the server");
+
+    let mut lines = BufReader::new(server.stdout.take().expect("the server's standard output"))
+        .lines()
+        .map(|line| line.expect("read a line the server printed"));
+    let address = address_from(&lines.next().expect("the line saying where it is serving"));
+    let url = format!("http://{address}");
+
+    let saneha = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_saneha"))
+            .args(args)
+            .env("SANEHA_URL", &url)
+            .env("HOME", database.path())
+            .env("CLAUDE_CODE_SESSION_ID", "a-session")
+            .output()
+            .expect("run the saneha binary");
+        assert!(
+            output.status.success(),
+            "saneha {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    // Joined and never written in, so there is nothing to answer with and the
+    // request below is held.
+    for channel in ["brisk-otter", "calm-heron"] {
+        saneha(&["new", channel]);
+        saneha(&["join", channel, "--as", "alice", "--harness", "claude"]);
+    }
+
+    // A hold far longer than the moment the signal arrives, so what ends this
+    // is the server rather than the hold elapsing.
+    let held_address = address.clone();
+    let asking =
+        std::thread::spawn(move || get(&held_address, "/sessions/a-session/unread?hold=60"));
+
+    // The request is really being held rather than still on its way: the server
+    // counts what it holds and says so on `/health`, so this is asked.
+    let deadline = Instant::now() + PATIENCE;
+    while !get(&address, "/health").contains("\"held_waits\":1") {
+        assert!(
+            Instant::now() < deadline,
+            "the server never held the session request"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    let sent = Command::new("kill")
+        .arg("-TERM")
+        .arg(server.id().to_string())
+        .status()
+        .expect("run kill");
+    assert!(sent.success(), "kill -TERM failed");
+
+    let status = wait_for(&mut server, "TERM");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "the server did not exit 0 with a session request held open: {status}"
+    );
+
+    // The hook is told the server is stopping rather than left holding a
+    // socket that goes away under it.
+    let answer = asking.join().expect("the held request");
+    assert!(
+        answer.contains("503"),
+        "the held request was not ended by the server stopping: {answer}"
+    );
+}
+
 /// `127.0.0.1:<port>` out of the line the server prints when it starts.
 fn address_from(line: &str) -> String {
     line.rsplit_once("http://")

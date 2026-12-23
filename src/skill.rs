@@ -100,6 +100,8 @@ pub enum Action {
     UpToDate,
     /// There is a `SKILL.md` there that saneha did not write.
     Skipped,
+    /// What saneha had put there is gone.
+    Removed,
     /// The write did not happen.
     Failed,
 }
@@ -112,6 +114,7 @@ impl Action {
             Action::Updated => "updated",
             Action::UpToDate => "up to date",
             Action::Skipped => "skipped",
+            Action::Removed => "removed",
             Action::Failed => "failed",
         }
     }

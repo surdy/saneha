@@ -383,7 +383,8 @@ fn a_waiter_does_not_outlive_the_process_that_started_it() {
     harness.kill().expect("kill the harness");
     harness.wait().expect("reap");
 
-    let deadline = Instant::now() + PATIENCE;
+    // It looks every five seconds.
+    let deadline = Instant::now() + PATIENCE * 3;
     while server.held_waits() > 0 {
         assert!(Instant::now() < deadline, "the waiter outlived its harness");
         std::thread::sleep(Duration::from_millis(20));
@@ -472,7 +473,7 @@ fn init_installs_the_hooks_only_when_asked() {
     let written = std::fs::read_to_string(&settings).expect("the settings");
     let parsed: serde_json::Value = serde_json::from_str(&written).expect("JSON");
     assert_eq!(
-        parsed["hooks"]["Stop"][0]["hooks"][0]["command"],
+        parsed["hooks"]["Stop"][0]["hooks"][0]["args"][2],
         env!("CARGO_BIN_EXE_saneha")
     );
 
@@ -483,6 +484,12 @@ fn init_installs_the_hooks_only_when_asked() {
         written
     );
 
+    let said = support::stdout_of("remove", &server.run(&["init", "--no-hooks"]));
+    assert!(said.contains("hooks removed"), "{said}");
+    assert_eq!(std::fs::read_to_string(&settings).expect("read"), "{}\n");
+    let said = support::stdout_of("remove again", &server.run(&["init", "--no-hooks"]));
+    assert!(said.contains("hooks not installed"), "{said}");
+
     std::fs::write(&settings, "{ mine").expect("break it");
     let refused = server.run(&["init", "--hooks"]);
     assert_eq!(refused.status.code(), Some(1));
@@ -491,4 +498,117 @@ fn init_installs_the_hooks_only_when_asked() {
         std::fs::read_to_string(&settings).expect("the settings"),
         "{ mine"
     );
+}
+
+/// The command `init --hooks` writes for `event`, ready to run, with the
+/// binary it names replaced by `binary`.
+fn installed(server: &TestServer, event: &str, binary: &str) -> Command {
+    std::fs::create_dir_all(server.home().join(".claude")).expect("a harness");
+    let init = server.run(&["init", "--hooks"]);
+    support::stdout_of("init --hooks", &init);
+    // The binary under test is a Cargo build, and that is worth a word.
+    assert!(String::from_utf8_lossy(&init.stderr).contains("Cargo build"));
+    let settings = std::fs::read(server.home().join(".claude/settings.json")).expect("settings");
+    let settings: serde_json::Value = serde_json::from_slice(&settings).expect("JSON");
+    let handler = &settings["hooks"][event][0]["hooks"][0];
+    let args = handler["args"].as_array().expect("args");
+
+    // `server.command` for its environment, and none of its program.
+    let mut command = Command::new(handler["command"].as_str().expect("command"));
+    for arg in &args[..args.len() - 1] {
+        command.arg(arg.as_str().expect("an argument"));
+    }
+    command.arg(binary);
+    for (key, value) in server.command(&[]).get_envs() {
+        match value {
+            Some(value) => command.env(key, value),
+            None => command.env_remove(key),
+        };
+    }
+    command
+}
+
+/// What an older binary does with a verb it does not have is exit 2, which is
+/// the code that wakes. The installed entry has to stand in front of that.
+#[cfg(unix)]
+#[test]
+fn an_installed_hook_is_silent_over_a_binary_without_the_verb() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (server, remote) = conversation();
+    send(&remote, "eager-delta", "lead@here", "one");
+    let old = server.home().join("saneha");
+    std::fs::write(
+        &old,
+        "#!/bin/sh\necho 'unrecognized subcommand' >&2\nexit 2\n",
+    )
+    .expect("write");
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).expect("mode");
+    let old = old.to_str().expect("a path");
+    assert_eq!(
+        Command::new(old).output().expect("run").status.code(),
+        Some(2)
+    );
+
+    for event in ["PostToolUse", "PostToolUseFailure", "Stop"] {
+        for binary in [old, "/nowhere/saneha"] {
+            let input = input(event, SESSION).to_string();
+            Hook::start(installed(&server, event, binary), &input)
+                .finish()
+                .silent();
+        }
+    }
+}
+
+#[test]
+fn an_installed_hook_says_what_the_verb_says() {
+    let (server, remote) = conversation();
+    send(&remote, "eager-delta", "lead@here", "one");
+    let binary = env!("CARGO_BIN_EXE_saneha");
+    let failed = input("PostToolUseFailure", SESSION).to_string();
+    let ended = Hook::start(installed(&server, "PostToolUseFailure", binary), &failed).finish();
+    let answer: serde_json::Value = serde_json::from_str(&ended.out).expect("one JSON object");
+    let specific = &answer["hookSpecificOutput"];
+    assert_eq!(specific["hookEventName"], "PostToolUseFailure");
+    assert!(specific["additionalContext"].is_string());
+
+    send(&remote, "eager-delta", "lead@here", "two");
+    let stop = input("Stop", SESSION).to_string();
+    let ended = Hook::start(installed(&server, "Stop", binary), &stop).finish();
+    assert_eq!((ended.code, ended.out.as_str()), (Some(2), ""));
+    assert!(ended.err.starts_with("saneha: 2 unread"), "{}", ended.err);
+}
+
+/// The guard ends in `exec`, so the process the harness started is the waiter
+/// itself and not a shell in between that would outlive the harness for it.
+#[test]
+fn an_installed_waiter_is_the_harness_s_own_child() {
+    let (server, _remote) = conversation();
+    let stop = input("Stop", SESSION).to_string();
+    let command = installed(&server, "Stop", env!("CARGO_BIN_EXE_saneha"));
+    let mut waiting = Hook::start(command, &stop);
+    server.wait_until_holding(1);
+    let holder = std::fs::read_to_string(state(&server).join(format!("{SESSION}.wait")))
+        .expect("the lock names its holder");
+    assert_eq!(holder.trim(), waiting.child.id().to_string());
+    waiting.child.kill().expect("kill");
+    waiting.child.wait().expect("reap");
+}
+
+#[test]
+fn a_usage_error_under_hook_is_not_the_code_that_wakes() {
+    let server = TestServer::start();
+    for args in [
+        &["hook", "wait", "--bogus"][..],
+        &["hook", "nope"],
+        &["hook", "wait", "--timeout", "0"],
+        &["hook"],
+    ] {
+        assert_eq!(server.run(args).status.code(), Some(1), "{args:?}");
+    }
+    assert_eq!(
+        server.run(&["hook", "wait", "--help"]).status.code(),
+        Some(0)
+    );
+    assert_eq!(server.run(&["wait", "--bogus"]).status.code(), Some(2));
 }

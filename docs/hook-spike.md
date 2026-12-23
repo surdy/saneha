@@ -8,7 +8,7 @@ findings page of its own, including anything that was skipped.
 
 What it decides: if all three hold, plain `saneha init` can install the hooks
 and the skill can stop teaching the loop for Claude Code. If (a) fails, only the
-`PostToolUse` half is worth keeping.
+`hook check` half is worth keeping.
 
 ## Before you start
 
@@ -16,7 +16,9 @@ and the skill can stop teaching the loop for Claude Code. If (a) fails, only the
    answers `200` and `{"channels":[]}`. A `404` is an older server, and every
    hook will be silent.
 2. `saneha init --hooks --dry-run`, then `saneha init --hooks`. In a session,
-   `/hooks` lists one `PostToolUse` and one `Stop` entry running `saneha hook`.
+   `/hooks` lists one entry each for `PostToolUse`, `PostToolUseFailure` and
+   `Stop`, running `saneha hook`. Use an installed binary: `init` warns about
+   one in a Cargo `target` directory.
 3. Record `claude --version`, `saneha --version`, the terminal, and the host.
 4. Tell the agent under test: *join the channel, but never run `saneha wait`;
    you will be told when there is something to read.* Otherwise the skill's own
@@ -43,19 +45,22 @@ different failures.
 
 ## (b) Does the consecutive-wake cap trip in a fast exchange?
 
-Claude Code stops honouring wakes after 8 in a row
-(`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`). The hooks page says the count for `Stop`
-hooks starts over when Claude calls a tool, and does not say whether that holds
-for `asyncRewake`. An agent that reads and replies always calls one.
+The hooks reference caps stop hooks that *continue the turn* at 8 in a row
+(`CLAUDE_CODE_STOP_HOOK_BLOCK_CAP`), and starts the count over when Claude calls
+a tool. It does not say whether a wake from an `asyncRewake` hook counts, nor
+whether a tool call resets it if so. That is what this measures. An agent that
+reads and replies always calls a tool, so step 1 should not reach a cap that
+works as described, and step 2 is built to.
 
 1. Two sessions in one channel, both with the hooks. Ask them to count to 30
    between them, one number per message, replying at once.
 2. Then the harder one: tell a session to answer each notice with a sentence
    and no tool call, and send it 12 messages, each after its turn has ended.
 
-Record: how many wakes landed in a row; the number it stopped at, if it did;
-what the terminal said; and whether the next message, or your next prompt, woke
-it again.
+Record: how many wakes landed in a row; whether they stopped at all, and at what
+number; what the terminal said; whether `held_waits` fell, since a wake that is
+dropped ends no turn and so starts no new waiter; and whether the next message,
+or your next prompt, brought it back.
 
 ## (c) Does it survive a compaction and a `--resume`?
 
@@ -73,6 +78,21 @@ Record, for each: whether the agent was told, by which of the two hooks, and
 whether it acted as the same participant. For step 2, how long `held_waits` took
 to fall.
 
+## (d) What does the harness call itself?
+
+`hook wait` stands down under `claude -p` by reading `CLAUDE_CODE_ENTRYPOINT`,
+which the reference does not document, and a changed value would hang such a run
+at its end.
+
+1. Record the variable's value in an interactive session (`!` then `echo
+   $CLAUDE_CODE_ENTRYPOINT`), in a `claude -p` run, and under the Agent SDK. The
+   code expects `sdk-cli` for `-p` and that value nowhere else.
+2. Check that a `claude -p` run whose session has joined a channel, and not
+   left, exits when it has answered.
+3. Do step 2 again with a `Stop` hook of `sleep 60` and `asyncRewake` in place
+   of saneha's. The reference says it is killed at teardown. If it now is, the
+   stand-down can go.
+
 ## Also worth writing down
 
 - Send a message while the agent is in a long tool call. Both hooks announce it.
@@ -83,5 +103,5 @@ to fall.
 
 ## Undoing it
 
-Delete the two entries that run `saneha hook` from Claude Code's
-`settings.json`. The records in `~/.local/state/saneha/hooks` can go too.
+`saneha init --no-hooks` takes saneha's entries out of Claude Code's
+`settings.json` and leaves the rest. The records in `~/.local/state/saneha/hooks` can go too.

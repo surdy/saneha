@@ -1228,6 +1228,10 @@ async fn session_unread(
             () = tokio::time::sleep(left) => {}
             _ = stopping.changed() => return Err(Failure::stopping()),
         }
+        // What woke this may have been a delete, which forgets the channel's
+        // notifier. Going round with the old list would make it again, for a
+        // name nothing will ever forget a second time.
+        channels = serving.store.session_unread(&session)?;
     }
 }
 
@@ -1502,6 +1506,65 @@ impl From<StoreError> for Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn join_as(store: &Store, channel: &str, name: &str, session: Option<&str>) {
+        let request = serde_json::from_value(serde_json::json!({
+            "name": name, "host": "here", "harness": "claude", "session_id": session,
+            "same_host_session_live": false,
+        }))
+        .expect("a join request");
+        store.join(channel, &request).expect("join");
+    }
+
+    /// A session held on two channels, one of them deleted under it: the hold
+    /// goes on for the other, and the deleted one's notifier stays forgotten.
+    #[tokio::test]
+    async fn a_delete_under_a_held_session_leaves_no_notifier_behind() {
+        let store = Store::open_in_memory().expect("open");
+        for channel in ["brisk-otter", "calm-heron"] {
+            store.create_channel(Some(channel), None).expect("create");
+            join_as(&store, channel, "lead", None);
+            join_as(&store, channel, "beta", Some("a-session"));
+        }
+        let serving = Arc::new(Serving::new(Arc::new(store), Options::default()));
+        let held = tokio::spawn(session_unread(
+            State(Arc::clone(&serving)),
+            Path("a-session".to_string()),
+            ApiQuery(SessionQuery {
+                hold: Some(30),
+                known: None,
+            }),
+        ));
+        let settle = || tokio::time::sleep(Duration::from_millis(100));
+        settle().await;
+        assert_eq!(serving.waiters.channels().len(), 2);
+
+        let _ = delete_channel(
+            State(Arc::clone(&serving)),
+            Path("brisk-otter".to_string()),
+            ApiQuery(DeleteQuery { confirm: true }),
+        )
+        .await
+        .unwrap_or_else(|failure| panic!("delete: {}", failure.message));
+        settle().await;
+        assert!(!held.is_finished(), "the other channel is still held on");
+        assert_eq!(
+            serving.waiters.channels().keys().collect::<Vec<_>>(),
+            ["calm-heron"]
+        );
+
+        serving
+            .store
+            .send("calm-heron", "lead@here", "hello", &[], &[], None)
+            .expect("send");
+        serving.waiters.wake("calm-heron");
+        let answer = tokio::time::timeout(Duration::from_secs(5), held)
+            .await
+            .expect("woken")
+            .expect("the handler");
+        assert!(answer.is_ok());
+        assert_eq!(serving.waiters.held(), 0);
+    }
 
     /// What a transcript poll is allowed to ask for. The cap is the server's
     /// and not the caller's, and asking for none of it is not the same request

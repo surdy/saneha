@@ -18,6 +18,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::api::{SessionUnread, MAX_HOLD};
 use crate::client::{Remote, SessionAnswer};
@@ -43,7 +44,7 @@ const LONGEST_BACKOFF: Duration = Duration::from_secs(30);
 
 /// How often a held wait looks whether the harness that started it is still
 /// there.
-const PARENT_CHECK: Duration = Duration::from_secs(1);
+const PARENT_CHECK: Duration = Duration::from_secs(5);
 
 /// How long the files of a session nobody has heard from are kept.
 const KEEP_FILES: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -56,15 +57,28 @@ const PRINT_MODE: &str = "sdk-cli";
 const WAKE: u8 = 2;
 
 /// What a hook is told on standard input, as much of it as is read here.
-#[derive(Debug, Default, Deserialize)]
+///
+/// Each field is read on its own, so one whose type is not the expected one
+/// costs that field and no other. Losing `agent_id` because something beside it
+/// changed shape would start telling subagents.
+#[derive(Debug, Default, PartialEq, Eq)]
 struct Input {
-    #[serde(default)]
     session_id: Option<String>,
-    #[serde(default)]
     hook_event_name: Option<String>,
-    /// Present only when the hook fired inside a subagent.
-    #[serde(default)]
-    agent_id: Option<String>,
+    /// Whether the hook fired inside a subagent. Any value at all says so.
+    in_a_subagent: bool,
+}
+
+impl Input {
+    fn of(raw: &[u8]) -> Input {
+        let input: Value = serde_json::from_slice(raw).unwrap_or_default();
+        let text = |key: &str| input.get(key).and_then(Value::as_str).map(str::to_string);
+        Input {
+            session_id: text("session_id"),
+            hook_event_name: text("hook_event_name"),
+            in_a_subagent: input.get("agent_id").is_some_and(|id| !id.is_null()),
+        }
+    }
 }
 
 /// The session a hook fired in, and which event it was.
@@ -85,8 +99,8 @@ fn fired() -> Option<Fired> {
     if !stdin.is_terminal() {
         let _ = stdin.read_to_end(&mut raw);
     }
-    let input: Input = serde_json::from_slice(&raw).unwrap_or_default();
-    if input.agent_id.is_some() {
+    let input = Input::of(&raw);
+    if input.in_a_subagent {
         return None;
     }
     let session = input
@@ -246,11 +260,16 @@ fn parent() -> Option<u32> {
 /// the resumed session started would find a live holder and stand down. The
 /// lock is the kernel's and goes with the process.
 fn end_with(started_by: Option<u32>) {
-    if started_by.is_none() {
+    let Some(started_by) = started_by else {
         return;
-    }
+    };
+    // An orphan is handed to pid 1, so a parent that was already 1 is a harness
+    // that went before this looked, and one that would never be seen to go. The
+    // exception is a container whose first process is the harness, and it says
+    // so in the pid it publishes.
+    let orphaned = started_by == 1 && std::env::var("CLAUDE_PID").as_deref() != Ok("1");
     std::thread::spawn(move || loop {
-        if parent() != started_by {
+        if orphaned || parent() != Some(started_by) {
             std::process::exit(0);
         }
         std::thread::sleep(PARENT_CHECK);
@@ -417,10 +436,13 @@ impl Files {
             }
         };
         file.lock().ok()?;
-        let mut raw = String::new();
-        file.read_to_string(&mut raw).ok()?;
-        // A record cut short by a crash is one notice said twice, not a fault.
-        let before: BTreeMap<String, Told> = serde_json::from_str(&raw).unwrap_or_default();
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw).ok()?;
+        // A record that is not one, whatever it holds, is one notice said
+        // twice and not a fault. It is read as bytes so that this is true of
+        // bytes that are not text: a record nothing would ever rewrite is a
+        // session nothing would ever tell again.
+        let before: BTreeMap<String, Told> = serde_json::from_slice(&raw).unwrap_or_default();
 
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
         // Only what is still unread is carried over, so reading a channel, or
@@ -608,11 +630,29 @@ mod tests {
     fn a_record_that_cannot_be_read_is_started_again() {
         let home = tempfile::tempdir().expect("temporary directory");
         let files = files(home.path());
-        std::fs::write(files.path("json"), "{\"brisk-ot").expect("write half a record");
-        let claimed = files
-            .claim(Telling::Busy, &[unread("brisk-otter", 5)])
-            .expect("a claim");
-        assert_eq!(claimed.due.len(), 1);
+        for broken in [&b"{\"brisk-ot"[..], b"[1, 2]", b"\xff\xfe\x00\x9f not text"] {
+            std::fs::write(files.path("json"), broken).expect("break the record");
+            let claim = || {
+                files
+                    .claim(Telling::Busy, &[unread("brisk-otter", 5)])
+                    .expect("a claim")
+                    .due
+                    .len()
+            };
+            assert_eq!(claim(), 1, "{broken:?}");
+            assert_eq!(claim(), 0, "{broken:?} was not written over");
+        }
+    }
+
+    #[test]
+    fn a_field_of_the_wrong_type_costs_only_itself() {
+        let input = Input::of(br#"{"session_id": "s", "hook_event_name": 7, "agent_id": "a"}"#);
+        assert_eq!(input.session_id.as_deref(), Some("s"));
+        assert_eq!(input.hook_event_name, None);
+        assert!(input.in_a_subagent);
+        assert!(Input::of(br#"{"session_id": [], "agent_id": 12}"#).in_a_subagent);
+        assert!(!Input::of(br#"{"session_id": "s", "agent_id": null}"#).in_a_subagent);
+        assert_eq!(Input::of(b"[]"), Input::default());
     }
 
     #[test]
