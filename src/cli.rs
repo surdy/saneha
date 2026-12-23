@@ -45,10 +45,10 @@ pub struct Cli {
 /// `saneha read brisk-otter --as reviewer` are the same command, and a verb
 /// with no participant behind it — `new`, `delete` — takes them and ignores
 /// them. `list`, `participants` and `fetch` need nobody either, and use them
-/// only to say what that participant has not read. A skill that was granted a name passes it to
-/// everything it runs rather than remembering which verbs have a caller
-/// (issue #32: they used to be per-verb, and the four that lacked them failed
-/// with a usage error).
+/// only to say what that participant has not read. A skill that was granted a
+/// name passes it to everything it runs rather than remembering which verbs
+/// have a caller (issue #32: they used to be per-verb, and the four that
+/// lacked them failed with a usage error).
 #[derive(Debug, Args, Clone, Default)]
 pub struct IdentityArgs {
     /// The name half of this identity, as `saneha join` works it out

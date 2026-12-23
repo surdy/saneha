@@ -185,6 +185,36 @@ fn a_session_that_is_found_by_itself_is_given_the_bare_command() {
     );
 }
 
+/// One request, head and body. Answering before the body has been read makes
+/// the close a reset, and then it is the send that fails and not the lookup.
+fn whole_request(stream: &mut std::net::TcpStream) -> String {
+    let mut request = Vec::new();
+    let mut some = [0; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&request).to_ascii_lowercase();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let expected = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |length| length.trim().parse().expect("a length"));
+            if body.len() >= expected {
+                return String::from_utf8_lossy(&request).into_owned();
+            }
+        }
+        match stream.read(&mut some) {
+            Ok(read) if read > 0 => request.extend_from_slice(&some[..read]),
+            _ => return String::from_utf8_lossy(&request).into_owned(),
+        }
+    }
+}
+
+/// Holds the connection until the other end is done with it. macOS refuses to
+/// set a read timeout on a socket its peer has already closed, which the
+/// client reports as a server it cannot reach.
+fn let_the_client_close(mut stream: std::net::TcpStream) {
+    let _ = std::io::copy(&mut stream, &mut std::io::sink());
+}
+
 /// A server that takes a send and then does `then` with whatever it is asked
 /// next, which no real one can be made to do on cue.
 fn takes_a_send_and_then(then: fn(&mut std::net::TcpStream)) -> String {
@@ -194,10 +224,9 @@ fn takes_a_send_and_then(then: fn(&mut std::net::TcpStream)) -> String {
         for stream in listener.incoming() {
             let mut stream = stream.expect("accept");
             std::thread::spawn(move || {
-                let mut request = [0; 4096];
-                let read = stream.read(&mut request).unwrap_or(0);
-                if !request[..read].starts_with(b"POST") {
-                    return then(&mut stream);
+                if !whole_request(&mut stream).starts_with("POST") {
+                    then(&mut stream);
+                    return let_the_client_close(stream);
                 }
                 let body = serde_json::to_string(&Message {
                     id: 7,
@@ -217,6 +246,7 @@ fn takes_a_send_and_then(then: fn(&mut std::net::TcpStream)) -> String {
                      content-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
+                let_the_client_close(stream);
             });
         }
     });
