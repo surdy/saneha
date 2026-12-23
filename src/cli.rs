@@ -15,8 +15,10 @@ use crate::api::{
 };
 use crate::client::{JoinAnswer, Remote, Waiting, URL_ENV};
 use crate::config;
+use crate::hook;
 use crate::identity;
 use crate::server;
+use crate::settings;
 use crate::skill;
 use crate::store::{self, Store};
 
@@ -105,6 +107,8 @@ pub enum Command {
     Skill,
     /// Install that skill into every harness on this machine
     Init(InitArgs),
+    /// What Claude Code's hooks run, once `init --hooks` has installed them
+    Hook(HookArgs),
 }
 
 #[derive(Debug, Args)]
@@ -380,6 +384,16 @@ pub struct InitArgs {
     #[arg(long, value_name = "URL")]
     pub url: Option<String>,
 
+    /// Also add two hooks to Claude Code's user settings, so that it tells an
+    /// agent about unread messages by itself
+    ///
+    /// Opt-in while the idle wake is unproven; docs/hook-spike.md is how to
+    /// prove it. Other settings and other hooks are left as they are, and a
+    /// file that is not valid JSON is refused. To undo it, delete the two
+    /// entries that run `saneha hook`.
+    #[arg(long)]
+    pub hooks: bool,
+
     /// Say what would happen and write nothing
     #[arg(long)]
     pub dry_run: bool,
@@ -387,6 +401,48 @@ pub struct InitArgs {
     /// Print the answer as JSON
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(
+    after_help = "Both read the hook's JSON on standard input for the session they are about, and \
+                  look at every open channel that session has joined and not left. A session in \
+                  none, a server that cannot be reached, or anything else going wrong is exit 0 \
+                  with nothing printed. Neither moves a read cursor."
+)]
+pub struct HookArgs {
+    #[command(subcommand)]
+    pub verb: HookVerb,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookVerb {
+    /// PostToolUse: print a notice for the model when something new is unread
+    Check,
+    /// Stop, with asyncRewake: hold until something new is unread, then exit 2
+    Wait(HookWaitArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct HookWaitArgs {
+    /// Give up after this many seconds and exit 0. The default ends a minute
+    /// before the timeout `init --hooks` gives the hook
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = settings::WAIT_TIMEOUT - 60,
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
+    pub timeout: u64,
+
+    /// How long one request may be held, for the tests, as in `saneha wait`
+    #[arg(
+        long,
+        value_name = "SECS",
+        hide = true,
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
+    pub hold: Option<u64>,
 }
 
 /// Parses the command line and runs it.
@@ -419,6 +475,10 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Command::Delete(args) => done(delete(args)),
         Command::Skill => done(skill()),
         Command::Init(args) => done(init(args)),
+        Command::Hook(args) => Ok(match args.verb {
+            HookVerb::Check => hook::check(),
+            HookVerb::Wait(args) => hook::wait(Duration::from_secs(args.timeout), args.hold),
+        }),
     }
 }
 
@@ -447,14 +507,25 @@ fn init(args: InitArgs) -> Result<()> {
     // error rather than a line lost under the list of pointers that did land.
     let saved = save_url(args.url.as_deref(), args.dry_run)?;
 
+    let hooks = install_hooks(&home, args.hooks, args.dry_run)?;
+
     if args.json {
-        let answer = serde_json::json!({"skills": outcomes, "url": saved});
+        let answer = serde_json::json!({"skills": outcomes, "url": saved, "hooks": hooks});
         write_out(&format!("{}\n", serde_json::to_string_pretty(&answer)?))?;
         return failures(&outcomes);
     }
 
     if let Some(saved) = &saved {
         say(&format!("{} {}", saved.action, saved.path.display()))?;
+    }
+    if let Some(hooks) = &hooks {
+        say(&format!(
+            "hooks {}{}  {}  (running {})",
+            if args.dry_run { "dry run: " } else { "" },
+            hooks.action.word(),
+            hooks.path.display(),
+            hooks.command
+        ))?;
     }
 
     if outcomes.is_empty() {
@@ -491,6 +562,25 @@ fn init(args: InitArgs) -> Result<()> {
     }
     write_out(&lines)?;
     failures(&outcomes)
+}
+
+/// Adds the two hooks when they were asked for, and only then (ADR-0013).
+///
+/// They run this very binary by its full path, because a harness's `PATH` is
+/// not a shell's and a hook that cannot be found is one nobody hears from.
+fn install_hooks(
+    home: &std::path::Path,
+    wanted: bool,
+    dry_run: bool,
+) -> Result<Option<settings::Installed>> {
+    if !wanted {
+        return Ok(None);
+    }
+    let binary = std::env::current_exe().context("could not work out where this binary is")?;
+    let binary = binary
+        .to_str()
+        .ok_or_else(|| anyhow!("{} cannot be written in JSON", binary.display()))?;
+    settings::install(&settings::path(home), binary, dry_run).map(Some)
 }
 
 /// The exit code an install earns: an error naming how many did not land, so

@@ -1,0 +1,494 @@
+//! What Claude Code's hooks run: who is told, of what, how often, and the exit
+//! code and the stream it is said on (ADR-0013).
+//!
+//! Every test runs the real `saneha hook` as its own process with a hook's
+//! JSON on its standard input, because the streams and the exit code are the
+//! whole of what a harness sees.
+
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use saneha::api::{JoinRequest, NewMessage};
+use saneha::client::{JoinAnswer, Remote};
+
+mod support;
+
+use support::TestServer;
+
+/// How long a hook that should have ended is given to do it.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+/// Long enough for a wake to have happened if one was going to.
+const SETTLE: Duration = Duration::from_millis(600);
+
+const SESSION: &str = "00893aaf-19fa-41d2-8238-13269b9b3ca0";
+
+fn join(remote: &Remote, channel: &str, name: &str, session: Option<&str>) -> String {
+    let request = JoinRequest {
+        name: name.to_string(),
+        host: "here".to_string(),
+        harness: "claude".to_string(),
+        key: None,
+        session_id: session.map(str::to_string),
+        pid: None,
+        pid_started_at: None,
+        cwd: None,
+        madari_pane: None,
+        same_host_session_live: false,
+        held_session_id: None,
+    };
+    match remote.join(channel, &request).expect("join") {
+        JoinAnswer::Granted(joined) => joined.identity,
+        JoinAnswer::Stale(message) => panic!("{message}"),
+    }
+}
+
+fn send(remote: &Remote, channel: &str, from: &str, body: &str) -> i64 {
+    let message = NewMessage {
+        from: from.to_string(),
+        body: body.to_string(),
+        to: Vec::new(),
+        attachments: Vec::new(),
+        key: None,
+    };
+    remote.send_message(channel, &message).expect("send").id
+}
+
+/// A server with `eager-delta` in it, `beta` there as [`SESSION`], and `lead`
+/// there as somebody else.
+fn conversation() -> (TestServer, Remote) {
+    let server = TestServer::start();
+    let remote = server.remote();
+    remote
+        .create_channel(Some("eager-delta"), None)
+        .expect("create");
+    join(&remote, "eager-delta", "lead", None);
+    join(&remote, "eager-delta", "beta", Some(SESSION));
+    (server, remote)
+}
+
+/// The JSON Claude Code's documentation shows for each event.
+fn input(event: &str, session: &str) -> serde_json::Value {
+    serde_json::json!({
+        "session_id": session,
+        "transcript_path": "/tmp/transcript.jsonl",
+        "cwd": "/tmp",
+        "permission_mode": "default",
+        "hook_event_name": event,
+        "tool_name": "Bash",
+        "tool_input": {"command": "true"},
+        "tool_response": {"stdout": "", "stderr": ""},
+    })
+}
+
+struct Hook {
+    child: Child,
+}
+
+struct Ended {
+    code: Option<i32>,
+    out: String,
+    err: String,
+}
+
+impl Ended {
+    #[track_caller]
+    fn silent(&self) {
+        assert_eq!(
+            (self.code, self.out.as_str(), self.err.as_str()),
+            (Some(0), "", "")
+        );
+    }
+}
+
+impl Hook {
+    fn start(mut command: Command, input: &str) -> Hook {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start the hook");
+        child
+            .stdin
+            .take()
+            .expect("standard input")
+            .write_all(input.as_bytes())
+            .expect("write the hook's input");
+        Hook { child }
+    }
+
+    fn running(&mut self) -> bool {
+        self.child.try_wait().expect("ask").is_none()
+    }
+
+    fn finish(mut self) -> Ended {
+        let deadline = Instant::now() + PATIENCE;
+        while self.running() {
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                panic!("the hook was still running after {PATIENCE:?}");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let (mut out, mut err) = (String::new(), String::new());
+        let mut stdout = self.child.stdout.take().expect("stdout");
+        stdout.read_to_string(&mut out).expect("read stdout");
+        let mut stderr = self.child.stderr.take().expect("stderr");
+        stderr.read_to_string(&mut err).expect("read stderr");
+        let code = self.child.wait().expect("reap").code();
+        Ended { code, out, err }
+    }
+}
+
+fn check(server: &TestServer) -> Ended {
+    let input = input("PostToolUse", SESSION).to_string();
+    Hook::start(server.command(&["hook", "check"]), &input).finish()
+}
+
+fn wait(server: &TestServer, args: &[&str]) -> Hook {
+    let args = [&["hook", "wait"], args].concat();
+    Hook::start(server.command(&args), &input("Stop", SESSION).to_string())
+}
+
+fn context(ended: &Ended) -> String {
+    assert_eq!((ended.code, ended.err.as_str()), (Some(0), ""));
+    let answer: serde_json::Value = serde_json::from_str(&ended.out).expect("one JSON object");
+    let specific = &answer["hookSpecificOutput"];
+    assert_eq!(specific["hookEventName"], "PostToolUse");
+    specific["additionalContext"]
+        .as_str()
+        .expect("additionalContext")
+        .to_string()
+}
+
+fn state(server: &TestServer) -> std::path::PathBuf {
+    server.home().join(".local/state/saneha/hooks")
+}
+
+#[test]
+fn the_lookup_covers_every_open_channel_the_session_is_present_in() {
+    let (server, remote) = conversation();
+    for name in ["calm-heron", "left-behind", "shut-door", "not-mine"] {
+        remote.create_channel(Some(name), None).expect("create");
+        join(&remote, name, "lead", None);
+        if name != "not-mine" {
+            join(&remote, name, "worker", Some(SESSION));
+        }
+        send(&remote, name, "lead@here", "hello");
+    }
+    remote.leave("left-behind", "worker@here").expect("leave");
+    remote
+        .close_channel("shut-door", "lead@here")
+        .expect("close");
+    send(&remote, "eager-delta", "beta@here", "my own words");
+
+    let (status, body) = server.raw("GET", &format!("/sessions/{SESSION}/unread"), b"");
+    assert_eq!(status, 200);
+    let body: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+    assert_eq!(
+        body,
+        serde_json::json!({"channels": [
+            {"channel": "calm-heron", "identity": "worker@here", "unread": 1, "newest": 3,
+             "from": "lead@here"},
+            {"channel": "eager-delta", "identity": "beta@here", "unread": 0},
+        ]})
+    );
+
+    let (status, body) = server.raw("GET", "/sessions/nobody/unread?hold=60", b"");
+    assert_eq!((status, body.as_str()), (200, "{\"channels\":[]}"));
+    let (status, _) = server.raw("GET", "/sessions/nobody/unread?known=nonsense", b"");
+    assert_eq!(status, 400);
+}
+
+#[test]
+fn check_points_at_what_is_unread_and_moves_nothing() {
+    let (server, remote) = conversation();
+    check(&server).silent();
+
+    send(&remote, "eager-delta", "lead@here", "the secret plan");
+    let latest = send(&remote, "eager-delta", "lead@here", "and the rest");
+    let said = context(&check(&server));
+    assert!(
+        said.starts_with(&format!(
+            "saneha: 2 unread in eager-delta, latest #{latest} from lead@here — run: saneha read \
+             eager-delta --as beta\n"
+        )),
+        "{said}"
+    );
+    assert!(said.contains("did not type it"), "{said}");
+    assert!(!said.contains("the secret plan"), "{said}");
+    let beta = remote
+        .participant("eager-delta", "beta@here")
+        .expect("look up")
+        .expect("beta");
+    assert_eq!(beta.read_cursor, 0);
+}
+
+#[test]
+fn check_says_a_thing_once_and_the_next_thing_again() {
+    let (server, remote) = conversation();
+    send(&remote, "eager-delta", "lead@here", "one");
+    context(&check(&server));
+    check(&server).silent();
+    // The turn ends with it still unread, by choice. That is not a wake.
+    let mut waiting = wait(&server, &[]);
+    server.wait_until_holding(1);
+    std::thread::sleep(SETTLE);
+    assert!(waiting.running());
+
+    send(&remote, "eager-delta", "lead@here", "two");
+    assert_eq!(waiting.finish().code, Some(2));
+    assert!(context(&check(&server)).contains("2 unread"));
+    check(&server).silent();
+}
+
+#[test]
+fn parallel_checks_say_it_once_between_them() {
+    let (server, remote) = conversation();
+    send(&remote, "eager-delta", "lead@here", "one");
+    let input = input("PostToolUse", SESSION).to_string();
+    let hooks: Vec<Hook> = (0..6)
+        .map(|_| Hook::start(server.command(&["hook", "check"]), &input))
+        .collect();
+    let spoke = hooks
+        .into_iter()
+        .map(Hook::finish)
+        .filter(|ended| !ended.out.is_empty())
+        .count();
+    assert_eq!(spoke, 1);
+}
+
+#[test]
+fn a_subagent_is_told_nothing_and_does_not_spend_the_notice() {
+    let (server, remote) = conversation();
+    send(&remote, "eager-delta", "lead@here", "one");
+    let mut inside = input("PostToolUse", SESSION);
+    inside["agent_id"] = "agent-1".into();
+    Hook::start(server.command(&["hook", "check"]), &inside.to_string())
+        .finish()
+        .silent();
+    context(&check(&server));
+}
+
+#[test]
+fn the_session_comes_from_the_environment_when_the_input_has_none() {
+    let (server, remote) = conversation();
+    send(&remote, "eager-delta", "lead@here", "one");
+    let mut command = server.command(&["hook", "check"]);
+    command.env("CLAUDE_CODE_SESSION_ID", SESSION);
+    context(&Hook::start(command, "").finish());
+}
+
+#[test]
+fn wait_exits_two_on_what_is_already_there_and_says_it_on_stderr() {
+    let (server, remote) = conversation();
+    send(&remote, "eager-delta", "lead@here", "one");
+    let ended = wait(&server, &[]).finish();
+    assert_eq!((ended.code, ended.out.as_str()), (Some(2), ""));
+    assert!(ended.err.starts_with("saneha: 1 unread in eager-delta"));
+
+    // Still unread at the next turn's end, and not worth another turn.
+    let ended = wait(&server, &["--timeout", "1"]).finish();
+    ended.silent();
+}
+
+#[test]
+fn wait_is_woken_by_a_message_in_any_channel_and_by_nothing_else() {
+    let (server, remote) = conversation();
+    remote
+        .create_channel(Some("calm-heron"), None)
+        .expect("create");
+    join(&remote, "calm-heron", "lead", None);
+    join(&remote, "calm-heron", "beta", Some(SESSION));
+
+    let mut waiting = wait(&server, &[]);
+    server.wait_until_holding(1);
+    assert_eq!(server.held_waits(), 1, "one request, not one per channel");
+
+    join(&remote, "calm-heron", "gamma", None);
+    remote.leave("calm-heron", "gamma@here").expect("leave");
+    send(&remote, "eager-delta", "beta@here", "my own words");
+    std::thread::sleep(SETTLE);
+    assert!(waiting.running(), "none of those is a message from anybody");
+
+    send(&remote, "calm-heron", "lead@here", "hello");
+    let ended = waiting.finish();
+    assert_eq!(ended.code, Some(2));
+    assert!(ended.err.contains("in calm-heron"), "{}", ended.err);
+    assert_eq!(server.held_waits(), 0);
+}
+
+#[test]
+fn wait_finds_a_channel_joined_while_it_was_held() {
+    let (server, remote) = conversation();
+    let waiting = wait(&server, &["--hold", "1"]);
+    server.wait_until_holding(1);
+    remote
+        .create_channel(Some("calm-heron"), None)
+        .expect("create");
+    join(&remote, "calm-heron", "lead", None);
+    join(&remote, "calm-heron", "beta", Some(SESSION));
+    send(&remote, "calm-heron", "lead@here", "hello");
+    let ended = waiting.finish();
+    assert_eq!(ended.code, Some(2));
+    assert!(ended.err.contains("in calm-heron"), "{}", ended.err);
+}
+
+#[test]
+fn an_ending_with_nothing_new_is_silent() {
+    let (server, remote) = conversation();
+    wait(&server, &["--timeout", "1"]).finish().silent();
+
+    let waiting = wait(&server, &[]);
+    server.wait_until_holding(1);
+    remote
+        .close_channel("eager-delta", "lead@here")
+        .expect("close");
+    waiting.finish().silent();
+}
+
+#[test]
+fn a_session_has_one_waiter_and_a_killed_one_does_not_block_the_next() {
+    let (server, remote) = conversation();
+    let mut first = wait(&server, &[]);
+    server.wait_until_holding(1);
+    wait(&server, &[]).finish().silent();
+    assert!(first.running());
+
+    first.child.kill().expect("kill");
+    first.child.wait().expect("reap");
+    let mut second = wait(&server, &[]);
+    std::thread::sleep(SETTLE);
+    assert!(second.running());
+    send(&remote, "eager-delta", "lead@here", "one");
+    assert_eq!(second.finish().code, Some(2));
+}
+
+/// The harness goes and its waiter goes with it, or the lock would keep every
+/// waiter of the resumed session out.
+#[test]
+fn a_waiter_does_not_outlive_the_process_that_started_it() {
+    let (server, _remote) = conversation();
+    // Two commands, so the shell stays as the parent rather than becoming the
+    // hook. The input goes through a file: a background job's own is /dev/null.
+    let input_file = server.home().join("input.json");
+    std::fs::write(&input_file, input("Stop", SESSION).to_string()).expect("write the input");
+    let mut harness = server
+        .shell("\"$SANEHA\" hook wait < \"$HOME/input.json\"; true")
+        .spawn()
+        .expect("start a harness");
+    server.wait_until_holding(1);
+    harness.kill().expect("kill the harness");
+    harness.wait().expect("reap");
+
+    let deadline = Instant::now() + PATIENCE;
+    while server.held_waits() > 0 {
+        assert!(Instant::now() < deadline, "the waiter outlived its harness");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let mut next = wait(&server, &[]);
+    std::thread::sleep(SETTLE);
+    assert!(next.running(), "the lock went with the old waiter");
+    next.child.kill().expect("kill");
+}
+
+/// `claude -p` waits for the hook before it exits, so there it must not hold.
+#[test]
+fn a_print_mode_session_is_not_held_open() {
+    let (server, remote) = conversation();
+    send(&remote, "eager-delta", "lead@here", "one");
+    let mut command = server.command(&["hook", "wait"]);
+    command.env("CLAUDE_CODE_ENTRYPOINT", "sdk-cli");
+    Hook::start(command, &input("Stop", SESSION).to_string())
+        .finish()
+        .silent();
+}
+
+#[test]
+fn a_session_in_no_channel_is_silent_and_leaves_no_files() {
+    let server = TestServer::start();
+    check(&server).silent();
+    wait(&server, &[]).finish().silent();
+    assert!(!state(&server).exists());
+}
+
+#[test]
+fn no_server_or_a_dead_one_or_nonsense_is_silent() {
+    let (server, remote) = conversation();
+    send(&remote, "eager-delta", "lead@here", "one");
+    let stop = input("Stop", SESSION).to_string();
+    for verb in ["check", "wait"] {
+        // Nothing listens on port 1; the empty address is no address at all.
+        for url in ["http://127.0.0.1:1", "", "http://"] {
+            let mut command = server.command(&["hook", verb]);
+            command.env("SANEHA_URL", url).env_remove("XDG_CONFIG_HOME");
+            let started = Instant::now();
+            Hook::start(command, &stop).finish().silent();
+            assert!(started.elapsed() < Duration::from_secs(4));
+        }
+        for nonsense in ["", "not json", "{\"session_id\": \"../../etc\"}"] {
+            Hook::start(server.command(&["hook", verb]), nonsense)
+                .finish()
+                .silent();
+        }
+    }
+    // The dead address was left alone; this one still answers.
+    context(&check(&server));
+}
+
+#[test]
+fn a_server_that_never_answers_costs_two_seconds_once() {
+    let server = TestServer::start();
+    let deaf = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", deaf.local_addr().expect("address"));
+    let input = input("PostToolUse", SESSION).to_string();
+    let run = || {
+        let mut command = server.command(&["hook", "check"]);
+        command.env("SANEHA_URL", &url);
+        let started = Instant::now();
+        Hook::start(command, &input).finish().silent();
+        started.elapsed()
+    };
+    let first = run();
+    assert!(first >= Duration::from_secs(1) && first < Duration::from_secs(4));
+    assert!(run() < Duration::from_secs(1));
+}
+
+#[test]
+fn init_installs_the_hooks_only_when_asked() {
+    let server = TestServer::start();
+    std::fs::create_dir_all(server.home().join(".claude/skills")).expect("a harness");
+    let settings = server.home().join(".claude/settings.json");
+
+    support::stdout_of("init", &server.run(&["init"]));
+    assert!(!settings.exists());
+    support::stdout_of("dry run", &server.run(&["init", "--hooks", "--dry-run"]));
+    assert!(!settings.exists());
+
+    let said = support::stdout_of("init --hooks", &server.run(&["init", "--hooks"]));
+    assert!(said.contains("hooks installed"), "{said}");
+    let written = std::fs::read_to_string(&settings).expect("the settings");
+    let parsed: serde_json::Value = serde_json::from_str(&written).expect("JSON");
+    assert_eq!(
+        parsed["hooks"]["Stop"][0]["hooks"][0]["command"],
+        env!("CARGO_BIN_EXE_saneha")
+    );
+
+    let said = support::stdout_of("again", &server.run(&["init", "--hooks"]));
+    assert!(said.contains("hooks up to date"), "{said}");
+    assert_eq!(
+        std::fs::read_to_string(&settings).expect("the settings"),
+        written
+    );
+
+    std::fs::write(&settings, "{ mine").expect("break it");
+    let refused = server.run(&["init", "--hooks"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("not valid JSON"));
+    assert_eq!(
+        std::fs::read_to_string(&settings).expect("the settings"),
+        "{ mine"
+    );
+}

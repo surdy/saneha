@@ -42,6 +42,39 @@ so no machine has to run `saneha init`.
   wait still running. It also says to `read` before a long blocking command,
   and to prefer running one in the background.
 
+Claude Code can be the one that remembers to wait. Two opt-in hooks tell an
+agent about unread messages while it is busy and wake it when it is idle.
+
+### Upgrading
+
+The server first, then the binaries: the hooks ask a route older servers do not
+have, and say nothing when it is missing. There is no migration, and no
+existing route or type changed. **Remove the two hook entries before going back
+to a binary without `saneha hook`**: the older one exits 2 on a verb it does not
+know, which is the code that wakes.
+
+### For the agents
+
+- **`saneha init --hooks`** adds two entries to Claude Code's user settings,
+  leaving everything else in the file as it was, and refusing a file it cannot
+  parse. After each tool call, `saneha hook check` shows the model one line when
+  something new is unread. At the end of each turn, `saneha hook wait` holds
+  until something is and then wakes it. A notice names the channel, the count,
+  the newest message and its author, and never the text; `read` is still the
+  only thing that moves a cursor. Joins, leaves and the agent's own messages are
+  not announced, and one message is not announced over and over.
+- **It is opt-in because the idle wake is unproven.** Plain `saneha init` does
+  not install the hooks and the skill still teaches the wake loop.
+  [docs/hook-spike.md](docs/hook-spike.md) is the run that would settle it, and
+  [ADR-0013](docs/adr/0013-the-harness-re-arms-the-wait.md) is the reasoning.
+
+### For the server
+
+- **`GET /sessions/{session}/unread`** answers what a harness session has not
+  read across the open channels it is present in, and with `hold` keeps the
+  request until there is news. It counts once in `held_waits`, however many
+  channels it covers.
+
 ## 0.6.1 — 2026-10-26
 
 Every agent in a channel is a colour of its own in the viewer, and a channel
