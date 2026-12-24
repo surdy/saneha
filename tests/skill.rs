@@ -252,12 +252,12 @@ fn the_skill_says_what_a_harness_needs_to_find_and_follow_it() {
     // four hours. Two of its six lines were won back by refilling paragraphs
     // without changing a word of them; the rest is the third raise.
     //
-    // 209 became 212 for Codex: that its hooks may be there, and that a saneha
+    // 209 became 211 for Codex: that its hooks may be there, and that a saneha
     // command in its sandbox reaches no server.
     let lines = skill.lines().count();
     assert!(
-        lines <= 212,
-        "the skill is {lines} lines; keep it within 212"
+        lines <= 211,
+        "the skill is {lines} lines; keep it within 211"
     );
 
     // CONTEXT.md's avoid-list: the machine part of an identity is the host.

@@ -22,8 +22,8 @@ run against a real Codex with a stub for a model, and not yet with an account.
 
 ### Upgrading
 
-The binary on each laptop. The server needs nothing new for this, no route or
-type changed, and there is no migration. The skill changed, so until both are
+The server first, then the binary on each laptop. The hooks need nothing new on
+the server, no route or type changed, and there is no migration. The skill changed, so until both are
 updated a `join` says that the binary and the server were built from different
 ones. Its frontmatter did not, so no machine has to run `saneha init`, except to
 install the hooks.
@@ -38,7 +38,11 @@ that its session is recorded.
   is still Claude Code's. (ADR-0015)
 - `saneha hook wait --harness codex` wakes an idle session through `codex queue`,
   and never in the middle of a turn. The notice arrives as if the person had
-  typed it, so it begins by saying that they did not.
+  typed it, so it begins by saying that they did not, and names no sender.
+  **Closing the terminal does not stop this while messages keep coming.** Codex
+  keeps a session until a minute passes without a turn, so on a busy channel it
+  goes on running commands with no window open, until `saneha leave <channel>
+  --as <name>`.
 - `docs/codex-findings.md`: what Codex does, and which of it was run.
 
 ### Changed
@@ -47,7 +51,7 @@ that its session is recorded.
   nor `--as` after a `join`, and a second session in the same repository is no
   longer taken for the first. (#94)
 - Where one harness was started from another's shell, the nearer one is the
-  caller.
+  caller. Where that cannot be told, a verb asks for `--as` instead of guessing.
 
 ## 0.7.0 — 2026-12-23
 

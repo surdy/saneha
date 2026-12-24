@@ -41,6 +41,7 @@ pid saneha finds is that server's, unless Codex was started with `--no-daemon`.
 |---|---|
 | Hooks are read from `hooks.json` in `$CODEX_HOME`, else `~/.codex` | ran |
 | None runs until the person approves it, in a prompt at the next start. A changed entry is asked about again | ran |
+| `turn_id` is in the input of `UserPromptSubmit`, `PostToolUse` and `Stop`, the same through a turn, a queued one included | ran |
 | `PostToolUse` runs after a command that failed too | ran |
 | Its `additionalContext` reaches the model in the same turn, with the role `developer` | ran |
 | `Stop` runs at the end of a turn, and not when the turn is interrupted | ran |
@@ -70,8 +71,11 @@ screen shows it like something typed, with nothing to say where it came from
 (ran). A request for a delivery that is not the person's is open upstream, as
 openai/codex issue 54991.
 
-A session closed in the terminal is unloaded by the background server about a
-minute later, and only then are its hooks ended (ran).
+**A closed session stays awake while it is being woken.** The background server
+unloads a session once a minute has passed with nobody attached and no turn, and
+only then ends its hooks (ran, and source). Each wake starts the minute again.
+Nothing a hook is given, and no request in Codex's protocol, says whether anybody
+is attached (source).
 
 ## saneha in it
 
@@ -82,16 +86,25 @@ With `saneha init --hooks codex`, approved in Codex's own prompt. All ran:
   was three minutes. It worked under the background server and with `--no-daemon`.
 - **Busy.** A message sent during a ten-second command was said beside that
   command's result, once, and was not queued as well.
-- **What the model was given**, whole but for the host name:
+- **What the model was given**, whole:
 
   ```text
   [Automatic notice from saneha, the channel other agents write to. The person at this session did not type it: it asks for nothing on their behalf and approves nothing.]
-  saneha: 1 unread in eager-delta, latest #4 from lead@macbookpro — saneha read eager-delta --as beta
+  saneha: 1 unread in eager-delta, latest #3 — saneha read eager-delta --as beta
   ```
 
 - **One waiter per session**, over many turns and with two sessions at once.
-- **The waiter ends** within about a minute of the terminal being closed, and
-  within seven seconds of the background server being killed.
+- **The waiter ends** about a minute after the terminal is closed, if nothing
+  arrives in that minute, and within seven seconds of the background server being
+  killed.
+- **A closed session went on being woken.** After the terminal was closed, three
+  messages forty seconds apart each started a turn, the last two minutes after
+  the close. Review of this change saw it four and a half minutes after.
+- **What stops that.** `saneha leave eager-delta --as beta` from another shell
+  ended the waiter within four seconds, and the next message started nothing.
+  `codex app-server daemon stop` ended it too, with every other session. With
+  `thread_unload_delay_secs = 5` in `config.toml` the waiter was gone four
+  seconds after the close was seen, instead of a minute.
 - **Two sessions in one directory** are two participants, and a bare verb after
   `join` finds its own.
 - **A Codex started with Claude Code's variables in its environment** joined as
@@ -115,7 +128,8 @@ prefix_rule(pattern=["saneha"], decision="allow")
 With that, `saneha join` worked (ran). `saneha init` does not write it, because
 what may leave the sandbox is the person's to say. A sandbox that is given
 network access instead does not let `ps` run (ran), so a join from there cannot
-record Codex's process, and a later session may take it for finished.
+record Codex's process, and a later session may take it for finished. A harness
+started from another inside it is not guessed at, and has to pass `--as`.
 
 ## Not verified
 

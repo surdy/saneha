@@ -75,30 +75,46 @@ pub const HARNESSES: &[HarnessMarker] = &[
     },
 ];
 
+/// Several harnesses left their markers here, and which of them is running this
+/// could not be told.
+#[derive(Debug)]
+pub struct Undecided;
+
 /// The harness this process is running inside, or `None` if nothing matched.
 ///
 /// One harness started from another's shell inherits its markers, and acting as
 /// the outer session would read its messages. So where several match, the
-/// nearest of their processes above this one decides. Where `ps` cannot say,
-/// as in Codex's sandbox, it is the first in the table.
-pub fn detect_harness() -> Option<&'static HarnessMarker> {
-    let first = detect_harness_in(env_value)?;
+/// nearest of their processes above this one decides. Where that cannot be
+/// seen, as in a sandbox that lets no `ps` run, neither is guessed at.
+pub fn detect_harness() -> Result<Option<&'static HarnessMarker>, Undecided> {
     let marked: Vec<_> = HARNESSES
         .iter()
         .filter(|harness| env_value(harness.env).is_some())
         .collect();
-    if marked.len() == 1 {
-        return Some(first);
+    match marked[..] {
+        [] => Ok(None),
+        [only] => Ok(Some(only)),
+        _ => match nearest(&marked, ancestors(), env_value) {
+            Some(harness) => Ok(Some(harness)),
+            None => Err(Undecided),
+        },
     }
-    nearest(&marked, ancestors(), env_value).or(Some(first))
 }
 
-/// Which of `marked` is the first met going up through `ancestors`.
+/// Which of `marked` is the first met going up through `ancestors`. None of
+/// them, when one could be passed on the way without being known: it has no
+/// process name to go by, and published no pid.
 fn nearest(
     marked: &[&'static HarnessMarker],
     mut ancestors: impl Iterator<Item = Process>,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Option<&'static HarnessMarker> {
+    let can_be_known = |harness: &&HarnessMarker| {
+        harness.process.is_some() || harness.pid_env.and_then(&lookup).is_some()
+    };
+    if !marked.iter().all(can_be_known) {
+        return None;
+    }
     ancestors.find_map(|process| {
         marked.iter().copied().find(|harness| {
             let published = harness.pid_env.and_then(&lookup);
@@ -522,6 +538,15 @@ mod tests {
         // Codex's background server keeps the environment it was started from.
         assert_eq!(above(&[(60, "bash"), (50, "codex")]), Some("codex"));
         assert_eq!(above(&[(60, "/x/codex-notes"), (50, "zsh")]), None);
+        assert_eq!(above(&[]), None, "no `ps` to ask");
+
+        // A Claude Code that publishes no pid would be walked past unseen.
+        let outer = Process {
+            pid: 30,
+            command: codex.to_string(),
+        };
+        let found = nearest(&both, std::iter::once(outer), environment(&[]));
+        assert!(found.is_none());
     }
 
     #[test]

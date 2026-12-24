@@ -804,20 +804,28 @@ impl Caller {
 /// project and the harness, on this host.
 fn caller(me: &IdentityArgs) -> Result<Caller> {
     let given_harness = trimmed(me.harness.as_deref());
+    let given_name = trimmed(me.as_name.as_deref());
     let harness = match &given_harness {
         Some(given) => {
             store::validate_harness(given)?;
             given.clone()
         }
-        None => identity::detect_harness()
-            .map(|marker| marker.id.to_string())
-            .unwrap_or_else(|| identity::UNKNOWN_HARNESS.to_string()),
+        None => match identity::detect_harness() {
+            Ok(Some(marker)) => marker.id.to_string(),
+            Err(identity::Undecided) if given_name.is_none() => {
+                return Err(anyhow!(
+                    "this environment has the marks of more than one harness, and which of them \
+                     is running this cannot be told; a guess could act as another agent, so say \
+                     who you are with --as NAME"
+                ));
+            }
+            _ => identity::UNKNOWN_HARNESS.to_string(),
+        },
     };
 
     let host = identity::host(store::HOST.max);
     store::validate_host(&host)?;
 
-    let given_name = trimmed(me.as_name.as_deref());
     let name = match &given_name {
         Some(given) => given.clone(),
         None => identity::derived_name(
