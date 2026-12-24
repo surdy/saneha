@@ -292,11 +292,12 @@ fn recognised(handler: &Value, verb: &str) -> Option<Form> {
     let command = handler.get("command")?.as_str()?;
     let Some(args) = handler.get("args") else {
         let words = plain_words(command)?;
-        let run = words.iter().position(|word| !is_assignment(word))?;
+        let run = words.iter().position(|word| !word.assigns)?;
         let [binary, hook, given] = &words[run..] else {
             return None;
         };
-        return (is_saneha(binary) && hook == "hook" && given == verb).then_some(Form::ByHand);
+        let ours = is_saneha(&binary.text) && hook.text == "hook" && given.text == verb;
+        return ours.then_some(Form::ByHand);
     };
     let args: Vec<&str> = args
         .as_array()?
@@ -305,9 +306,9 @@ fn recognised(handler: &Value, verb: &str) -> Option<Form> {
         .collect::<Option<_>>()?;
     let ours = match args.as_slice() {
         ["hook", given] => is_saneha(command) && *given == verb,
-        ["-c", script, binary] => {
-            command == "/bin/sh" && is_saneha(binary) && *script == guarded(verb)
-        }
+        // Nobody else writes that script, so it is ours whatever the binary it
+        // was given is called, `saneha-dev` say.
+        ["-c", script, _] => command == "/bin/sh" && *script == guarded(verb),
         _ => false,
     };
     ours.then_some(Form::Written)
@@ -318,23 +319,42 @@ fn is_saneha(path: &str) -> bool {
     Path::new(path).file_name() == Some("saneha".as_ref())
 }
 
-/// Whether a shell word before the command is `NAME=value`.
-fn is_assignment(word: &str) -> bool {
-    word.split_once('=').is_some_and(|(name, _)| {
-        !name.starts_with(|c: char| c.is_ascii_digit())
-            && !name.is_empty()
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-    })
+/// One word of a shell string, without its quotes.
+#[derive(Default)]
+struct Word {
+    text: String,
+    /// Whether it is `NAME=value`, were it to come before the command. To a
+    /// shell it is not when any of `NAME=` is quoted.
+    assigns: bool,
+    /// Whether a quote or a backslash came before any `=`.
+    quoted: bool,
+}
+
+impl Word {
+    fn quote(&mut self) {
+        self.quoted |= !self.assigns;
+    }
+
+    fn push(&mut self, c: char) {
+        self.assigns |= c == '=' && !self.quoted && is_a_name(&self.text);
+        self.text.push(c);
+    }
+}
+
+fn is_a_name(name: &str) -> bool {
+    !name.starts_with(|c: char| c.is_ascii_digit())
+        && !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// The words of a shell string that is one simple command, unquoted but not
 /// expanded, or `None` when it is more than that: a second command, a
 /// redirection, a substitution, or a quote left open.
-fn plain_words(line: &str) -> Option<Vec<String>> {
+fn plain_words(line: &str) -> Option<Vec<Word>> {
     let mut words = Vec::new();
-    let mut word: Option<String> = None;
+    let mut word: Option<Word> = None;
     let mut quote = None;
-    let mut chars = line.trim().chars().peekable();
+    let mut chars = line.trim_matches([' ', '\t', '\n']).chars().peekable();
     while let Some(c) = chars.next() {
         let substitutes = c == '`' || (c == '$' && chars.peek() == Some(&'('));
         match (quote, c) {
@@ -344,14 +364,19 @@ fn plain_words(line: &str) -> Option<Vec<String>> {
             (Some(_), '\\') if !matches!(chars.peek(), Some('"' | '\\' | '$' | '`')) => {
                 word.get_or_insert_default().push(c);
             }
-            (_, '\\') => word.get_or_insert_default().push(chars.next()?),
+            (_, '\\') => {
+                let word = word.get_or_insert_default();
+                word.quote();
+                word.push(chars.next()?);
+            }
             (Some(_), _) => word.get_or_insert_default().push(c),
             (None, '\'' | '"') => {
                 quote = Some(c);
-                word.get_or_insert_default();
+                word.get_or_insert_default().quote();
             }
             (None, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '\n') => return None,
-            (None, _) if c.is_whitespace() => words.extend(word.take()),
+            // Blanks as the shell has them, and not every space Unicode has.
+            (None, ' ' | '\t') => words.extend(word.take()),
             (None, _) => word.get_or_insert_default().push(c),
         }
     }
@@ -581,6 +606,22 @@ mod tests {
     }
 
     #[test]
+    fn a_binary_by_another_name_is_installed_once_and_removed() {
+        let (_directory, path) = directory();
+        install(&path, "/opt/bin/saneha-dev", false).expect("install");
+        let bytes = std::fs::read(&path).expect("the settings");
+        assert_eq!(
+            install(&path, "/opt/bin/saneha-dev", false)
+                .expect("again")
+                .action,
+            Action::UpToDate
+        );
+        assert_eq!(std::fs::read(&path).expect("the settings"), bytes);
+        remove(&path, false).expect("remove");
+        assert_eq!(read(&path), json!({}));
+    }
+
+    #[test]
     fn a_shell_string_is_ours_only_as_one_plain_command() {
         let ours = |command: &str| recognised(&json!({"command": command}), "check").is_some();
         for command in [
@@ -598,6 +639,10 @@ mod tests {
             "saneha hook check --bogus",
             "saneha --as x hook check",
             "1A=1 saneha hook check",
+            "\"A=1\" saneha hook check",
+            "A\\=1 saneha hook check",
+            "saneha\u{a0}hook\u{a0}check",
+            "\u{a0}saneha hook check",
             "'saneha hook check'",
             "\"$(evil)/saneha\" hook check",
             "A=`evil` saneha hook check",

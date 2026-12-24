@@ -65,11 +65,13 @@ that, takes them out.
   a wrapper script, or a program whose name merely ends in `saneha`, is left
   alone by both options, and so is an event list that was already empty.
 - **One message is not said twice.** With the hooks installed, the line a verb
-  ends with stands for the hooks' notice of the same message, and the two are
-  worded alike. A backlog of `500+` is still said by both, because only the hook
+  ends with stands for the hooks' notice of the same message for a minute, and
+  the two are worded alike. A backlog of `500+` is still said by both, because only the hook
   knows how long it is and what the latest is.
 - **A usage error under `saneha hook` exits 1** and not 2, the code that wakes,
   wherever `--as` and `--harness` are written.
+- **`saneha hook check` never waits long for its own record.** One that another
+  process has locked costs it a second, and then it says nothing.
 - **A held wait ends with its harness** when a hand-written entry leaves a shell
   between the two, on a Claude Code that publishes `CLAUDE_PID`.
 - **It is opt-in because the idle wake is unproven.** Plain `saneha init` does

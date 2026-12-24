@@ -760,3 +760,74 @@ fn a_verb_makes_no_state_directory_and_does_not_mind_a_broken_one() {
     assert_eq!(said(&verb(&server, &["participants", "eager-delta"])), line);
     assert!(started.elapsed() < Duration::from_secs(6));
 }
+
+/// Moves everything the session has been told `seconds` into the past.
+fn backdate(server: &TestServer, seconds: u64) {
+    let path = state(server).join(format!("{SESSION}.json"));
+    let raw = std::fs::read(&path).expect("the record");
+    let mut record: serde_json::Value = serde_json::from_slice(&raw).expect("JSON");
+    for told in record.as_object_mut().expect("channels").values_mut() {
+        for mark in told.as_object_mut().expect("marks").values_mut() {
+            let at = mark["at"].as_u64().expect("a time");
+            mark["at"] = (at - seconds).into();
+        }
+    }
+    std::fs::write(&path, record.to_string()).expect("write the record");
+}
+
+/// A subagent's shell has its parent's session id, so a verb it keeps running
+/// looks like the session being told, and the session has seen none of it.
+#[test]
+fn a_verb_run_over_and_over_does_not_hold_the_hooks_off() {
+    let (server, remote) = joined_by_the_cli(true);
+    send(&remote, "eager-delta", "lead@here", "one");
+    let post = || said(&verb(&server, &["send", "eager-delta", "progress"]));
+    assert!(post().contains("1 unread"));
+    check(&server).silent();
+    backdate(&server, 30);
+    assert!(post().contains("1 unread"));
+    check(&server).silent();
+    backdate(&server, 31);
+    assert!(post().contains("1 unread"));
+    context(&check(&server));
+
+    // That was a hook's own notice, and it lasts the ten minutes.
+    backdate(&server, 590);
+    post();
+    check(&server).silent();
+    backdate(&server, 11);
+    post();
+    context(&check(&server));
+}
+
+#[test]
+fn a_waiter_wakes_a_minute_after_a_verb_and_not_ten() {
+    let (server, remote) = joined_by_the_cli(true);
+    send(&remote, "eager-delta", "lead@here", "one");
+    said(&verb(&server, &["participants", "eager-delta"]));
+    wait(&server, &["--timeout", "1"]).finish().silent();
+    backdate(&server, 61);
+    said(&verb(&server, &["participants", "eager-delta"]));
+    assert_eq!(wait(&server, &[]).finish().code, Some(2));
+}
+
+#[test]
+fn a_locked_record_costs_check_a_second_and_a_waiter_nothing() {
+    let (server, remote) = conversation();
+    send(&remote, "eager-delta", "lead@here", "one");
+    std::fs::create_dir_all(state(&server)).expect("the state directory");
+    let record = state(&server).join(format!("{SESSION}.json"));
+    let held = std::fs::File::create(&record).expect("the record");
+    held.lock().expect("lock");
+
+    let started = Instant::now();
+    check(&server).silent();
+    assert!(started.elapsed() < Duration::from_secs(4));
+    // A waiter gives up when its own time does, and not before.
+    wait(&server, &["--timeout", "1"]).finish().silent();
+    let mut waiting = wait(&server, &[]);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert!(waiting.running());
+    drop(held);
+    assert_eq!(waiting.finish().code, Some(2));
+}

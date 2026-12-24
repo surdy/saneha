@@ -133,25 +133,35 @@ fn parent_pid() -> Option<u32> {
 /// dependency; if it will not answer, the caller reads that as "not running",
 /// which resumes rather than multiplies.
 pub fn process_start(pid: u32) -> Option<String> {
-    let output = Command::new("ps")
+    ask_ps("ps", pid).ok().flatten()
+}
+
+/// Whether the process that started when this says has gone, for a caller that
+/// asks again and again and must not act on one bad answer: a `ps` that could
+/// not be run, or did not finish, has not said that anything has gone.
+pub fn has_gone(pid: u32, started_at: &str) -> bool {
+    ask_ps("ps", pid).is_ok_and(|current| current.as_deref() != Some(started_at))
+}
+
+/// What `ps` says of a pid: when it started, nothing when there is no such
+/// process, or an error when it did not get as far as answering.
+fn ask_ps(ps: &str, pid: u32) -> std::io::Result<Option<String>> {
+    let output = Command::new(ps)
         .args(["-o", "lstart=", "-p", &pid.to_string()])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+        .output()?;
+    match output.status.code() {
+        Some(0) => {}
+        Some(1) => return Ok(None),
+        _ => return Err(std::io::Error::other(format!("ps: {}", output.status))),
     }
     // `lstart` is padded for a column; the value is the words, not the spaces.
     let started = String::from_utf8_lossy(&output.stdout)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    if started.is_empty() {
-        None
-    } else {
-        Some(started)
-    }
+    Ok(Some(started).filter(|started| !started.is_empty()))
 }
 
 /// Whether the process recorded at join time is the one running now: the pid
@@ -346,6 +356,21 @@ mod tests {
                 .find(|(name, _)| *name == key)
                 .map(|(_, value)| (*value).to_string())
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_ps_that_did_not_answer_does_not_say_a_process_has_gone() {
+        let mut child = Command::new("sleep").arg("60").spawn().expect("a process");
+        let pid = child.id();
+        let started = process_start(pid).expect("it is running");
+        assert!(!has_gone(pid, &started));
+        assert!(has_gone(pid, "some other time"));
+        child.kill().expect("kill");
+        child.wait().expect("reap");
+        assert!(has_gone(pid, &started));
+
+        assert!(ask_ps("/nowhere/ps", pid).is_err());
     }
 
     #[test]

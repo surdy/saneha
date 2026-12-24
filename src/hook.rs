@@ -22,7 +22,7 @@ use serde_json::Value;
 
 use crate::api::{Participant, SessionUnread, MAX_HOLD};
 use crate::client::{Remote, SessionAnswer};
-use crate::identity::{process_start, still_running};
+use crate::identity::{has_gone, process_start};
 
 /// How long a request that is not held may take. `check` stands between a
 /// session and its next step, so this is the most it can ever cost one.
@@ -35,6 +35,18 @@ const LEAVE_ALONE: Duration = Duration::from_secs(60);
 
 /// How long the same unread message goes without being announced again.
 const REPEAT_AFTER: u64 = 10 * 60;
+
+/// How long a verb's own unread line quiets the hooks about the same message.
+///
+/// Only long enough to cover the `check` that runs beside the same tool result.
+/// A verb cannot tell whom it told: a subagent's shell carries the session id
+/// of its parent, which never sees the line.
+const QUIET_AFTER_A_VERB: u64 = 60;
+
+/// How long `check` or a verb waits for a record another process has locked.
+/// The lock is held for one read and one write, so this is for a holder that
+/// was stopped in the middle.
+const LOCK_PATIENCE: Duration = Duration::from_secs(1);
 
 /// How many times one message may wake an idle session. A wake costs a model
 /// turn, and an agent that has ended three of them without reading has decided.
@@ -154,7 +166,7 @@ fn look_once() -> Option<(String, String)> {
         }
         Err(_) => return None,
     };
-    let claimed = files.claim(Telling::Busy, &channels)?;
+    let claimed = files.claim(Telling::Busy, &channels, LOCK_PATIENCE)?;
     Some((fired.event, notice(&claimed.due)?))
 }
 
@@ -199,7 +211,10 @@ fn held(timeout: Duration, hold: Option<u64>) -> Option<String> {
         if channels.is_empty() {
             return None;
         }
-        let claimed = files.claim(Telling::Idle, &channels)?;
+        // Nobody is kept waiting by this, so a locked record is waited for as
+        // long as a message would be.
+        let patience = deadline.saturating_duration_since(Instant::now());
+        let claimed = files.claim(Telling::Idle, &channels, patience)?;
         if let Some(notice) = notice(&claimed.due) {
             return Some(notice);
         }
@@ -289,7 +304,7 @@ fn end_with(started_by: Option<u32>) {
         let harness_gone = || {
             harness
                 .as_ref()
-                .is_some_and(|(pid, since)| !still_running(*pid, Some(since)))
+                .is_some_and(|(pid, since)| has_gone(*pid, since))
         };
         while !orphaned && parent() == Some(started_by) && !harness_gone() {
             std::thread::sleep(PARENT_CHECK);
@@ -319,7 +334,7 @@ pub fn pointer(
 
 /// Records that a verb has just told this session of `newest`, so the hooks
 /// do not say it again straight after (ADR-0013). It counts as a notice beside
-/// a tool result, which is what it is.
+/// a tool result, but a short one: see [`QUIET_AFTER_A_VERB`].
 ///
 /// Only for the session's own participant: a verb run as somebody else told the
 /// agent about that one's messages, and the session's own are still news.
@@ -384,6 +399,20 @@ struct Mark {
     id: i64,
     at: u64,
     times: u32,
+    /// Whether it was a verb that said it, to whoever ran the verb.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    by_a_verb: bool,
+}
+
+impl Mark {
+    /// When what it announced may be announced again.
+    fn over(&self) -> u64 {
+        let quiet = match self.by_a_verb {
+            true => QUIET_AFTER_A_VERB,
+            false => REPEAT_AFTER,
+        };
+        self.at.saturating_add(quiet)
+    }
 }
 
 /// What a session has been told about one channel, by each of the two.
@@ -413,16 +442,17 @@ impl Told {
     fn due_in(&self, telling: Telling, newest: i64, now: u64) -> Option<u64> {
         let of = |mark: Option<Mark>| mark.filter(|mark| mark.id == newest);
         let (busy, idle) = (of(self.busy), of(self.idle));
-        let last = match telling {
-            Telling::Busy => busy.map(|mark| mark.at),
+        let over = |mark: Option<Mark>| mark.map(|mark| mark.over());
+        let quiet_until = match telling {
+            Telling::Busy => over(busy),
             Telling::Idle => {
                 if idle.is_some_and(|mark| mark.times >= MOST_WAKES) {
                     return None;
                 }
-                busy.map(|mark| mark.at).max(idle.map(|mark| mark.at))
+                over(busy).max(over(idle))
             }
         };
-        Some(last.map_or(0, |at| REPEAT_AFTER.saturating_sub(now.saturating_sub(at))))
+        Some(quiet_until.map_or(0, |until| until.saturating_sub(now)))
     }
 
     fn mark(&mut self, telling: Telling, newest: i64, now: u64) {
@@ -435,7 +465,29 @@ impl Told {
             id: newest,
             at: now,
             times: before.map_or(0, |mark| mark.times) + 1,
+            by_a_verb: false,
         });
+    }
+
+    /// Marks what a verb said, and answers whether that changed anything.
+    ///
+    /// It never puts off what the hooks would say. A message already marked
+    /// keeps its mark, and a newer one takes over the time of a verb's mark no
+    /// hook has spoken since; otherwise a subagent that kept using the channel
+    /// would keep the hooks from the session it belongs to for good.
+    fn mark_by_a_verb(&mut self, newest: i64, now: u64) -> bool {
+        let at = match self.busy {
+            Some(mark) if mark.id == newest => return false,
+            Some(mark) if mark.by_a_verb => mark.at,
+            _ => now,
+        };
+        self.busy = Some(Mark {
+            id: newest,
+            at,
+            times: 1,
+            by_a_verb: true,
+        });
+        true
     }
 }
 
@@ -480,10 +532,15 @@ impl Files {
     /// under a lock: parallel tool calls run their hooks at the same time, and
     /// one message is one notice.
     ///
-    /// `None` when the record cannot be kept. Saying nothing is the safe half
+    /// `None` when the record cannot be kept, or stays locked for `patience`. Saying nothing is the safe half
     /// of that: a session told with nothing written down would be told again
     /// after every tool call.
-    fn claim(&self, telling: Telling, channels: &[SessionUnread]) -> Option<Claimed> {
+    fn claim(
+        &self,
+        telling: Telling,
+        channels: &[SessionUnread],
+        patience: Duration,
+    ) -> Option<Claimed> {
         // Nothing unread and nothing on file is the ordinary case, and it
         // writes nothing.
         if channels.iter().all(|channel| channel.newest.is_none()) && !self.path("json").exists() {
@@ -492,7 +549,7 @@ impl Files {
                 next_due: None,
             });
         }
-        let (file, before) = self.record()?;
+        let (file, before) = self.record(patience)?;
         let now = now()?;
         // Only what is still unread is carried over, so reading a channel, or
         // leaving it, clears what was said about it.
@@ -525,21 +582,23 @@ impl Files {
     /// lock. The other channels are left as they are: nothing was asked about
     /// them.
     fn told(&self, channel: &str, newest: i64) -> Option<()> {
-        let (file, mut told) = self.record()?;
-        told.entry(channel.to_string())
-            .or_default()
-            .mark(Telling::Busy, newest, now()?);
+        let (file, mut told) = self.record(LOCK_PATIENCE)?;
+        let now = now()?;
+        let entry = told.entry(channel.to_string()).or_default();
+        if !entry.mark_by_a_verb(newest, now) {
+            return Some(());
+        }
         keep(file, &told)
     }
 
     /// What the session has been told, and the file it is kept in, locked until
     /// that is dropped.
-    fn record(&self) -> Option<(File, BTreeMap<String, Told>)> {
+    fn record(&self, patience: Duration) -> Option<(File, BTreeMap<String, Told>)> {
         if !self.path("json").exists() {
             self.forget_old_sessions();
         }
         let mut file = self.open("json")?;
-        file.lock().ok()?;
+        lock_within(&file, patience)?;
         let mut raw = Vec::new();
         file.read_to_end(&mut raw).ok()?;
         // A record that is not one, whatever it holds, is one notice said
@@ -590,6 +649,25 @@ impl Files {
                 let _ = std::fs::remove_file(path);
             }
         }
+    }
+}
+
+/// Takes the lock on a record, or gives up once `patience` has run out.
+fn lock_within(file: &File, patience: Duration) -> Option<()> {
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(5);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Some(()),
+            Err(TryLockError::Error(_)) => return None,
+            Err(TryLockError::WouldBlock) => {}
+        }
+        let left = patience.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            return None;
+        }
+        std::thread::sleep(pause.min(left));
+        pause = (pause * 2).min(Duration::from_millis(100));
     }
 }
 
@@ -670,6 +748,26 @@ mod tests {
     }
 
     #[test]
+    fn a_verb_quiets_the_hooks_for_a_minute_however_often_it_is_run() {
+        for telling in [Telling::Busy, Telling::Idle] {
+            let mut told = Told::default();
+            assert!(told.mark_by_a_verb(5, 1000));
+            assert_eq!(told.due_in(telling, 5, 1000), Some(QUIET_AFTER_A_VERB));
+            assert!(!told.mark_by_a_verb(5, 1040));
+            // Nor does a newer message start the minute again.
+            assert!(told.mark_by_a_verb(6, 1050));
+            assert_eq!(told.due_in(telling, 6, 1050), Some(10));
+            assert_eq!(told.due_in(telling, 6, 1060), Some(0));
+
+            // Once a hook has spoken its own ten minutes hold, verb or no verb.
+            told.mark(Telling::Busy, 6, 1060);
+            assert!(!told.mark_by_a_verb(6, 1100));
+            assert_eq!(told.due_in(telling, 6, 1100), Some(REPEAT_AFTER - 40));
+            assert_eq!(told.due_in(telling, 6, 1060 + REPEAT_AFTER), Some(0));
+        }
+    }
+
+    #[test]
     fn one_message_wakes_a_session_three_times_and_no_more() {
         let mut told = Told::default();
         let mut now = 1000;
@@ -695,7 +793,7 @@ mod tests {
         let files = files(home.path());
         let claim = |channels: &[SessionUnread]| {
             files
-                .claim(Telling::Busy, channels)
+                .claim(Telling::Busy, channels, LOCK_PATIENCE)
                 .expect("a claim")
                 .due
                 .len()
@@ -719,7 +817,9 @@ mod tests {
         let home = tempfile::tempdir().expect("temporary directory");
         let files = files(home.path());
         let claim = |telling, channels: &[SessionUnread]| {
-            let claimed = files.claim(telling, channels).expect("a claim");
+            let claimed = files
+                .claim(telling, channels, LOCK_PATIENCE)
+                .expect("a claim");
             claimed.due.len()
         };
         let both = [unread("brisk-otter", 5), unread("calm-heron", 1)];
@@ -740,7 +840,7 @@ mod tests {
             std::fs::write(files.path("json"), broken).expect("break the record");
             let claim = || {
                 files
-                    .claim(Telling::Busy, &[unread("brisk-otter", 5)])
+                    .claim(Telling::Busy, &[unread("brisk-otter", 5)], LOCK_PATIENCE)
                     .expect("a claim")
                     .due
                     .len()
