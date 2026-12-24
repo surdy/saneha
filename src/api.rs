@@ -603,10 +603,24 @@ pub struct SessionUnread {
     pub newest: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// The newest of them that is addressed to the session or to nobody, which
+    /// is what an idle session is woken for: 0 when they are all for somebody
+    /// else. A server from before 0.8.0 does not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest_for_it: Option<i64>,
     /// The other direction: who has not read what the session itself sent
     /// them here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub overdue: Vec<Overdue>,
+}
+
+impl SessionUnread {
+    /// The message worth a wake here, if there is one. Whatever is newest, when
+    /// the server does not say whom it is for: a wake too many costs a turn,
+    /// and one too few is a message nobody hears of.
+    pub fn wakes_for(&self) -> Option<i64> {
+        self.newest_for_it.or(self.newest).filter(|id| *id > 0)
+    }
 }
 
 /// The body of `GET /sessions/{session}/unread`. Every open channel the

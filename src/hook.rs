@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{IsTerminal, Read, Seek, Write};
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -785,14 +786,17 @@ impl ToldOverdue {
 }
 
 impl Told {
-    /// Seconds until `newest` may be announced: 0 is now, `None` is never.
+    /// Seconds until the first of `ids` may be announced: 0 is now, `None` is
+    /// never. The last is the newest unread one, and they differ only for a
+    /// wake, when what came after was for somebody else: `check` having named
+    /// any of them has told the session of the first.
     ///
     /// Marks are compared for being this message and not for being older than
     /// it, so a channel deleted and made again under the same name, whose ids
     /// start over, is not silenced by what the first one reached.
-    fn due_in(&self, telling: Telling, newest: i64, now: u64) -> Option<u64> {
-        let of = |mark: Option<Mark>| mark.filter(|mark| mark.id == newest);
-        let (busy, idle) = (of(self.busy), of(self.idle));
+    fn due_in(&self, telling: Telling, ids: RangeInclusive<i64>, now: u64) -> Option<u64> {
+        let busy = self.busy.filter(|mark| ids.contains(&mark.id));
+        let idle = self.idle.filter(|mark| mark.id == *ids.start());
         let over = |mark: Option<Mark>| mark.map(|mark| mark.over());
         let quiet_until = match telling {
             Telling::Busy => over(busy),
@@ -916,9 +920,16 @@ impl Files {
                 }
                 continue;
             };
-            match told.due_in(telling, newest, now) {
+            // A wake costs a turn, so it is only for what is addressed to the
+            // session or to nobody. `check` costs a line and says all of it.
+            let about = match telling {
+                Telling::Busy => Some(newest),
+                Telling::Idle => channel.wakes_for(),
+            };
+            let due_in = about.and_then(|id| told.due_in(telling, id..=newest, now));
+            match due_in {
                 Some(0) => {
-                    told.mark(telling, newest, now);
+                    told.mark(telling, about.unwrap_or(newest), now);
                     due.push(channel.clone());
                 }
                 Some(wait) => next_due = Some(next_due.map_or(wait, |next| next.min(wait))),
@@ -1133,6 +1144,7 @@ mod tests {
             unread: 1,
             newest: Some(newest),
             from: Some("alpha@there".to_string()),
+            newest_for_it: None,
             overdue: Vec::new(),
         }
     }
@@ -1327,24 +1339,24 @@ mod tests {
     #[test]
     fn a_notice_beside_a_tool_result_quiets_both_and_a_wake_quiets_only_wakes() {
         let mut told = Told::default();
-        assert_eq!(told.due_in(Telling::Idle, 5, 1000), Some(0));
+        assert_eq!(told.due_in(Telling::Idle, 5..=5, 1000), Some(0));
         told.mark(Telling::Idle, 5, 1000);
-        assert_eq!(told.due_in(Telling::Idle, 5, 1000), Some(REPEAT_AFTER));
-        assert_eq!(told.due_in(Telling::Busy, 5, 1000), Some(0));
+        assert_eq!(told.due_in(Telling::Idle, 5..=5, 1000), Some(REPEAT_AFTER));
+        assert_eq!(told.due_in(Telling::Busy, 5..=5, 1000), Some(0));
 
         let mut told = Told::default();
         told.mark(Telling::Busy, 5, 1000);
         assert_eq!(
-            told.due_in(Telling::Busy, 5, 1100),
+            told.due_in(Telling::Busy, 5..=5, 1100),
             Some(REPEAT_AFTER - 100)
         );
         assert_eq!(
-            told.due_in(Telling::Idle, 5, 1100),
+            told.due_in(Telling::Idle, 5..=5, 1100),
             Some(REPEAT_AFTER - 100)
         );
         // Something newer is news to both.
-        assert_eq!(told.due_in(Telling::Busy, 6, 1100), Some(0));
-        assert_eq!(told.due_in(Telling::Idle, 6, 1100), Some(0));
+        assert_eq!(told.due_in(Telling::Busy, 6..=6, 1100), Some(0));
+        assert_eq!(told.due_in(Telling::Idle, 6..=6, 1100), Some(0));
     }
 
     #[test]
@@ -1352,19 +1364,42 @@ mod tests {
         for telling in [Telling::Busy, Telling::Idle] {
             let mut told = Told::default();
             assert!(told.mark_by_a_verb(5, 1000));
-            assert_eq!(told.due_in(telling, 5, 1000), Some(QUIET_AFTER_A_VERB));
+            assert_eq!(told.due_in(telling, 5..=5, 1000), Some(QUIET_AFTER_A_VERB));
             assert!(!told.mark_by_a_verb(5, 1040));
             // Nor does a newer message start the minute again.
             assert!(told.mark_by_a_verb(6, 1050));
-            assert_eq!(told.due_in(telling, 6, 1050), Some(10));
-            assert_eq!(told.due_in(telling, 6, 1060), Some(0));
+            assert_eq!(told.due_in(telling, 6..=6, 1050), Some(10));
+            assert_eq!(told.due_in(telling, 6..=6, 1060), Some(0));
 
             // Once a hook has spoken its own ten minutes hold, verb or no verb.
             told.mark(Telling::Busy, 6, 1060);
             assert!(!told.mark_by_a_verb(6, 1100));
-            assert_eq!(told.due_in(telling, 6, 1100), Some(REPEAT_AFTER - 40));
-            assert_eq!(told.due_in(telling, 6, 1060 + REPEAT_AFTER), Some(0));
+            assert_eq!(told.due_in(telling, 6..=6, 1100), Some(REPEAT_AFTER - 40));
+            assert_eq!(told.due_in(telling, 6..=6, 1060 + REPEAT_AFTER), Some(0));
         }
+    }
+
+    #[test]
+    fn a_wake_is_for_the_session_and_check_says_everything() {
+        let home = tempfile::tempdir().expect("temporary directory");
+        let files = files(home.path());
+        let claim = |telling, for_it, newest| {
+            let mut channel = unread("brisk-otter", newest);
+            channel.newest_for_it = for_it;
+            let claimed = files.claim(telling, &[channel], LOCK_PATIENCE);
+            claimed.expect("a claim").due.len()
+        };
+        assert_eq!(claim(Telling::Idle, Some(0), 5), 0);
+        assert_eq!(claim(Telling::Idle, Some(6), 6), 1);
+        // What came after it was for somebody else, and is not another wake.
+        assert_eq!(claim(Telling::Idle, Some(6), 7), 0);
+        // `check` names the newest, and has told the session of the one before.
+        assert_eq!(claim(Telling::Busy, Some(8), 9), 1);
+        assert_eq!(claim(Telling::Idle, Some(8), 9), 0);
+        assert_eq!(claim(Telling::Idle, Some(8), 10), 0);
+        assert_eq!(claim(Telling::Idle, Some(11), 11), 1);
+        // A server that does not say whom it is for.
+        assert_eq!(claim(Telling::Idle, None, 12), 1);
     }
 
     #[test]
@@ -1372,19 +1407,19 @@ mod tests {
         let mut told = Told::default();
         let mut now = 1000;
         for _ in 0..MOST_WAKES {
-            assert_eq!(told.due_in(Telling::Idle, 5, now), Some(0));
+            assert_eq!(told.due_in(Telling::Idle, 5..=5, now), Some(0));
             told.mark(Telling::Idle, 5, now);
             now += REPEAT_AFTER;
         }
-        assert_eq!(told.due_in(Telling::Idle, 5, now), None);
-        assert_eq!(told.due_in(Telling::Idle, 6, now), Some(0));
+        assert_eq!(told.due_in(Telling::Idle, 5..=5, now), None);
+        assert_eq!(told.due_in(Telling::Idle, 6..=6, now), Some(0));
     }
 
     #[test]
     fn a_channel_made_again_under_the_same_name_is_not_silenced_by_the_first() {
         let mut told = Told::default();
         told.mark(Telling::Busy, 156, 1000);
-        assert_eq!(told.due_in(Telling::Busy, 2, 1000), Some(0));
+        assert_eq!(told.due_in(Telling::Busy, 2..=2, 1000), Some(0));
     }
 
     #[test]
