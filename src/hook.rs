@@ -20,8 +20,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::api::{SessionUnread, MAX_HOLD};
+use crate::api::{Participant, SessionUnread, MAX_HOLD};
 use crate::client::{Remote, SessionAnswer};
+use crate::identity::{process_start, still_running};
 
 /// How long a request that is not held may take. `check` stands between a
 /// session and its next step, so this is the most it can ever cost one.
@@ -106,9 +107,7 @@ fn fired() -> Option<Fired> {
     let session = input
         .session_id
         .or_else(|| crate::identity::session_id("claude"))?;
-    // It becomes a path in a URL and a file name, so it has to be able to be.
-    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
-    if session.is_empty() || session.len() > 128 || !session.chars().all(plain) {
+    if !can_be_a_file_name(&session) {
         return None;
     }
     Some(Fired {
@@ -117,6 +116,12 @@ fn fired() -> Option<Fired> {
             .hook_event_name
             .unwrap_or_else(|| "PostToolUse".to_string()),
     })
+}
+
+/// Whether a session id can be the path in a URL and the file name it becomes.
+fn can_be_a_file_name(session: &str) -> bool {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    !session.is_empty() && session.len() <= 128 && session.chars().all(plain)
 }
 
 /// `saneha hook check`: one quick look, and a line for the model when there is
@@ -259,6 +264,12 @@ fn parent() -> Option<u32> {
 /// longer wake, and a `--resume` of that session keeps its id: every waiter
 /// the resumed session started would find a live holder and stand down. The
 /// lock is the kernel's and goes with the process.
+///
+/// The parent is the harness for an entry `init` wrote. One written by hand may
+/// leave a shell between the two, which outlives the harness and hides that it
+/// went, so a harness that publishes another pid is watched as well. That asks
+/// `ps`, which is why the ordinary case does not, and where `ps` cannot say
+/// when it started the parent is all there is to go by.
 fn end_with(started_by: Option<u32>) {
     let Some(started_by) = started_by else {
         return;
@@ -267,13 +278,68 @@ fn end_with(started_by: Option<u32>) {
     // that went before this looked, and one that would never be seen to go. The
     // exception is a container whose first process is the harness, and it says
     // so in the pid it publishes.
-    let orphaned = started_by == 1 && std::env::var("CLAUDE_PID").as_deref() != Ok("1");
-    std::thread::spawn(move || loop {
-        if orphaned || parent() != Some(started_by) {
-            std::process::exit(0);
+    let published = std::env::var("CLAUDE_PID")
+        .ok()
+        .and_then(|pid| pid.parse::<u32>().ok());
+    let orphaned = started_by == 1 && published != Some(1);
+    std::thread::spawn(move || {
+        let harness = published
+            .filter(|pid| *pid != started_by)
+            .and_then(|pid| Some((pid, process_start(pid)?)));
+        let harness_gone = || {
+            harness
+                .as_ref()
+                .is_some_and(|(pid, since)| !still_running(*pid, Some(since)))
+        };
+        while !orphaned && parent() == Some(started_by) && !harness_gone() {
+            std::thread::sleep(PARENT_CHECK);
         }
-        std::thread::sleep(PARENT_CHECK);
+        std::process::exit(0);
     });
+}
+
+/// The words of every notice, whoever gives it: how many in which channel, the
+/// newest and its author where that is known, and the `read` that takes them.
+///
+/// `named` is the name that read has to pass. A verb leaves it out where a bare
+/// one would find the same participant; a hook always says it, because the
+/// environment the agent will run it in is not the one the hook can see.
+pub fn pointer(
+    channel: &str,
+    unread: &str,
+    latest: Option<(i64, Option<&str>)>,
+    named: Option<&str>,
+) -> String {
+    let latest = latest.map_or_else(String::new, |(id, from)| {
+        format!(", latest #{id} from {}", from.unwrap_or("somebody"))
+    });
+    let named = named.map_or_else(String::new, |name| format!(" --as {name}"));
+    format!("{unread} unread in {channel}{latest} — saneha read {channel}{named}")
+}
+
+/// Records that a verb has just told this session of `newest`, so the hooks
+/// do not say it again straight after (ADR-0013). It counts as a notice beside
+/// a tool result, which is what it is.
+///
+/// Only for the session's own participant: a verb run as somebody else told the
+/// agent about that one's messages, and the session's own are still news.
+///
+/// Only where a hook on this host has already made the state directory. The
+/// session's own file is made if it is missing, since the first message of a
+/// session is the one most likely to be said twice; but a host with no hooks
+/// is left without a trace of them.
+///
+/// Every failure is silence, and costs one line said twice.
+pub fn told_by_a_verb(channel: &str, me: &Participant, newest: i64) {
+    let Some(session) = crate::identity::session_id("claude") else {
+        return;
+    };
+    if me.session_id.as_ref() != Some(&session) || !can_be_a_file_name(&session) {
+        return;
+    }
+    if let Some(files) = Files::of(&session).filter(|files| files.directory.is_dir()) {
+        let _ = files.told(channel, newest);
+    }
 }
 
 /// What the model is shown: where, how much, from whom, and how to read it.
@@ -286,15 +352,13 @@ fn notice(due: &[SessionUnread]) -> Option<String> {
     let mut lines: Vec<String> = due
         .iter()
         .map(|channel| {
-            let name = channel.identity.split('@').next().unwrap_or_default();
-            format!(
-                "saneha: {} unread in {}, latest #{} from {} — run: saneha read {} --as {name}",
-                channel.unread,
-                channel.channel,
-                channel.newest.unwrap_or_default(),
-                channel.from.as_deref().unwrap_or("somebody"),
-                channel.channel,
-            )
+            let line = pointer(
+                &channel.channel,
+                &channel.unread.to_string(),
+                channel.newest.map(|id| (id, channel.from.as_deref())),
+                channel.identity.split('@').next(),
+            );
+            format!("saneha: {line}")
         })
         .collect();
     lines.push(
@@ -428,23 +492,8 @@ impl Files {
                 next_due: None,
             });
         }
-        let mut file = match self.path("json").exists() {
-            true => self.open("json")?,
-            false => {
-                self.forget_old_sessions();
-                self.open("json")?
-            }
-        };
-        file.lock().ok()?;
-        let mut raw = Vec::new();
-        file.read_to_end(&mut raw).ok()?;
-        // A record that is not one, whatever it holds, is one notice said
-        // twice and not a fault. It is read as bytes so that this is true of
-        // bytes that are not text: a record nothing would ever rewrite is a
-        // session nothing would ever tell again.
-        let before: BTreeMap<String, Told> = serde_json::from_slice(&raw).unwrap_or_default();
-
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+        let (file, before) = self.record()?;
+        let now = now()?;
         // Only what is still unread is carried over, so reading a channel, or
         // leaving it, clears what was said about it.
         let mut after = BTreeMap::new();
@@ -467,12 +516,38 @@ impl Files {
         }
 
         if after != before {
-            let body = serde_json::to_vec(&after).ok()?;
-            file.set_len(0).ok()?;
-            file.rewind().ok()?;
-            file.write_all(&body).ok()?;
+            keep(file, &after)?;
         }
         Some(Claimed { due, next_due })
+    }
+
+    /// Records a notice given by something other than a claim, under the same
+    /// lock. The other channels are left as they are: nothing was asked about
+    /// them.
+    fn told(&self, channel: &str, newest: i64) -> Option<()> {
+        let (file, mut told) = self.record()?;
+        told.entry(channel.to_string())
+            .or_default()
+            .mark(Telling::Busy, newest, now()?);
+        keep(file, &told)
+    }
+
+    /// What the session has been told, and the file it is kept in, locked until
+    /// that is dropped.
+    fn record(&self) -> Option<(File, BTreeMap<String, Told>)> {
+        if !self.path("json").exists() {
+            self.forget_old_sessions();
+        }
+        let mut file = self.open("json")?;
+        file.lock().ok()?;
+        let mut raw = Vec::new();
+        file.read_to_end(&mut raw).ok()?;
+        // A record that is not one, whatever it holds, is one notice said
+        // twice and not a fault. It is read as bytes so that this is true of
+        // bytes that are not text: a record nothing would ever rewrite is a
+        // session nothing would ever tell again.
+        let told = serde_json::from_slice(&raw).unwrap_or_default();
+        Some((file, told))
     }
 
     /// The lock that makes this the session's one waiter, or `None` when
@@ -516,6 +591,19 @@ impl Files {
             }
         }
     }
+}
+
+/// Writes a record over the one in the file, and lets go of its lock.
+fn keep(mut file: File, told: &BTreeMap<String, Told>) -> Option<()> {
+    let body = serde_json::to_vec(told).ok()?;
+    file.set_len(0).ok()?;
+    file.rewind().ok()?;
+    file.write_all(&body).ok()
+}
+
+fn now() -> Option<u64> {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    Some(since.as_secs())
 }
 
 fn age(path: &Path) -> Option<Duration> {
@@ -624,6 +712,24 @@ mod tests {
         assert_eq!(claim(&[read]), 0);
         let kept = std::fs::read_to_string(files.path("json")).expect("the record");
         assert_eq!(kept, "{}");
+    }
+
+    #[test]
+    fn what_a_verb_said_is_not_claimed_and_the_other_channels_still_are() {
+        let home = tempfile::tempdir().expect("temporary directory");
+        let files = files(home.path());
+        let claim = |telling, channels: &[SessionUnread]| {
+            let claimed = files.claim(telling, channels).expect("a claim");
+            claimed.due.len()
+        };
+        let both = [unread("brisk-otter", 5), unread("calm-heron", 1)];
+        files.told("brisk-otter", 5).expect("recorded");
+        assert_eq!(claim(Telling::Idle, &both), 1);
+        assert_eq!(claim(Telling::Busy, &both), 1);
+        // Saying it again leaves what is known of the other as it was.
+        files.told("brisk-otter", 5).expect("recorded");
+        assert_eq!(claim(Telling::Busy, &both), 0);
+        assert_eq!(claim(Telling::Busy, &[unread("brisk-otter", 6)]), 1);
     }
 
     #[test]

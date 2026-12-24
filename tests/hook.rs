@@ -212,7 +212,7 @@ fn check_points_at_what_is_unread_and_moves_nothing() {
     let said = context(&check(&server));
     assert!(
         said.starts_with(&format!(
-            "saneha: 2 unread in eager-delta, latest #{latest} from lead@here — run: saneha read \
+            "saneha: 2 unread in eager-delta, latest #{latest} from lead@here — saneha read \
              eager-delta --as beta\n"
         )),
         "{said}"
@@ -393,6 +393,30 @@ fn a_waiter_does_not_outlive_the_process_that_started_it() {
     std::thread::sleep(SETTLE);
     assert!(next.running(), "the lock went with the old waiter");
     next.child.kill().expect("kill");
+}
+
+/// An entry written by hand can leave a shell between the harness and the
+/// waiter. The harness publishes its pid, and that is what is watched.
+#[cfg(unix)]
+#[test]
+fn a_waiter_under_a_shell_ends_with_the_harness_it_was_told_of() {
+    let (server, _remote) = conversation();
+    let mut harness = Command::new("sleep").arg("60").spawn().expect("a harness");
+    let mut command = server.shell("\"$SANEHA\" hook wait; true");
+    command.env("CLAUDE_PID", harness.id().to_string());
+    let mut between = Hook::start(command, &input("Stop", SESSION).to_string());
+    server.wait_until_holding(1);
+    std::thread::sleep(SETTLE);
+    assert!(between.running());
+
+    harness.kill().expect("kill the harness");
+    harness.wait().expect("reap");
+    let deadline = Instant::now() + PATIENCE * 3;
+    while server.held_waits() > 0 {
+        assert!(Instant::now() < deadline, "the waiter outlived its harness");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    between.finish().silent();
 }
 
 /// `claude -p` waits for the hook before it exits, so there it must not hold.
@@ -603,12 +627,136 @@ fn a_usage_error_under_hook_is_not_the_code_that_wakes() {
         &["hook", "nope"],
         &["hook", "wait", "--timeout", "0"],
         &["hook"],
+        &["--as", "x", "hook", "nope"],
+        &["--as=x", "--harness", "y", "hook", "wait", "--bogus"],
+        &["--bogus", "hook", "check"],
+        &["--as", "--harness", "y", "hook", "check"],
     ] {
         assert_eq!(server.run(args).status.code(), Some(1), "{args:?}");
+    }
+    // Another verb's usage error is what it was, whoever it is run as.
+    for args in [
+        &["--as", "hook", "send"][..],
+        &["--as=x", "nope"],
+        &["send", "hook", "--bogus"],
+    ] {
+        assert_eq!(server.run(args).status.code(), Some(2), "{args:?}");
     }
     assert_eq!(
         server.run(&["hook", "wait", "--help"]).status.code(),
         Some(0)
     );
     assert_eq!(server.run(&["wait", "--bogus"]).status.code(), Some(2));
+}
+
+/// A verb run by the session itself, as Claude Code's shell would run it.
+fn verb(server: &TestServer, args: &[&str]) -> std::process::Output {
+    let env = [("CLAUDECODE", "1"), ("CLAUDE_CODE_SESSION_ID", SESSION)];
+    server.run_in(std::path::Path::new("."), args, &env)
+}
+
+/// `eager-delta` with `beta` joined by the CLI, on this host, so that a verb
+/// finds it by its session. The state directory is there when `hooks` is, as
+/// it is on any machine where a hook has had something to say.
+fn joined_by_the_cli(hooks: bool) -> (TestServer, Remote) {
+    let server = TestServer::start();
+    let remote = server.remote();
+    remote
+        .create_channel(Some("eager-delta"), None)
+        .expect("create");
+    join(&remote, "eager-delta", "lead", None);
+    let joined = verb(&server, &["join", "eager-delta", "--as", "beta"]);
+    support::stdout_of("join", &joined);
+    if hooks {
+        std::fs::create_dir_all(state(&server)).expect("the state directory");
+    }
+    (server, remote)
+}
+
+fn said(output: &std::process::Output) -> String {
+    support::stdout_of("the verb", output);
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn what_a_verb_has_just_said_the_hooks_do_not_say_again() {
+    let (server, remote) = joined_by_the_cli(true);
+    send(&remote, "eager-delta", "lead@here", "one");
+    let line = said(&verb(&server, &["send", "eager-delta", "busy"]));
+    assert!(
+        line.starts_with("saneha: 1 unread in eager-delta"),
+        "{line}"
+    );
+    check(&server).silent();
+    let mut waiting = wait(&server, &[]);
+    server.wait_until_holding(1);
+    std::thread::sleep(SETTLE);
+    assert!(waiting.running(), "it was told, so that is not a wake");
+
+    // The verb goes on saying it, and a newer message is news to the hooks.
+    assert_eq!(said(&verb(&server, &["participants", "eager-delta"])), line);
+    send(&remote, "eager-delta", "lead@here", "two");
+    assert_eq!(waiting.finish().code, Some(2));
+    let notice = context(&check(&server));
+
+    // One set of words, and a hook's notice does not quiet a verb.
+    let args = ["participants", "eager-delta", "--as", "beta"];
+    let line = said(&verb(&server, &args));
+    assert_eq!(notice.lines().next(), Some(line.trim_end()));
+}
+
+#[test]
+fn a_verb_that_did_not_tell_this_session_leaves_the_hooks_to_do_it() {
+    let (server, remote) = joined_by_the_cli(true);
+    let other = server.run(&["join", "eager-delta", "--as", "other"]);
+    support::stdout_of("join", &other);
+    send(&remote, "eager-delta", "lead@here", "one");
+
+    // Told about somebody else's unread messages, not its own.
+    let args = ["participants", "eager-delta", "--as", "other"];
+    assert!(said(&verb(&server, &args)).contains("1 unread"));
+    // Told into /dev/null.
+    let mut discarded = server.shell("\"$SANEHA\" participants eager-delta 2>/dev/null");
+    discarded
+        .env("CLAUDECODE", "1")
+        .env("CLAUDE_CODE_SESSION_ID", SESSION);
+    support::stdout_of("participants", &discarded.output().expect("run"));
+    context(&check(&server));
+}
+
+/// There is no newest message to record, and the hook knows what the verb's
+/// line could not say.
+#[test]
+fn a_backlog_the_verb_could_not_count_is_said_by_the_hook_too() {
+    let (server, remote) = joined_by_the_cli(true);
+    for _ in 0..=saneha::api::DEFAULT_MESSAGE_LIMIT {
+        send(&remote, "eager-delta", "lead@here", "more");
+    }
+    let line = said(&verb(&server, &["participants", "eager-delta"]));
+    assert!(line.contains("500+ unread"), "{line}");
+    assert!(context(&check(&server)).contains("501 unread in eager-delta, latest #"));
+}
+
+#[test]
+fn a_verb_makes_no_state_directory_and_does_not_mind_a_broken_one() {
+    let (server, remote) = joined_by_the_cli(false);
+    send(&remote, "eager-delta", "lead@here", "one");
+    let line = said(&verb(&server, &["participants", "eager-delta"]));
+    assert!(line.contains("1 unread"), "{line}");
+    assert!(!server.home().join(".local").exists());
+
+    // A directory where the record should be: nothing can be written there.
+    let record = state(&server).join(format!("{SESSION}.json"));
+    std::fs::create_dir_all(&record).expect("in the way");
+    let again = verb(&server, &["participants", "eager-delta"]);
+    assert_eq!(said(&again), line);
+    assert_eq!(again.status.code(), Some(0));
+
+    // A record somebody else has locked costs the budget and nothing more.
+    std::fs::remove_dir(&record).expect("out of the way");
+    let held = std::fs::File::create(&record).expect("the record");
+    held.lock().expect("lock");
+    let started = Instant::now();
+    assert_eq!(said(&verb(&server, &["participants", "eager-delta"])), line);
+    assert!(started.elapsed() < Duration::from_secs(6));
 }
