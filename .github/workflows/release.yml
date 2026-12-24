@@ -27,7 +27,7 @@ jobs:
   publish:
     # An Apple Silicon runner, which cross-compiles the Intel target with the
     # SDK it already has. The other direction would need a second runner.
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
