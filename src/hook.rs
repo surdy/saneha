@@ -793,7 +793,9 @@ impl Told {
     ///
     /// Marks are compared for being this message and not for being older than
     /// it, so a channel deleted and made again under the same name, whose ids
-    /// start over, is not silenced by what the first one reached.
+    /// start over, is not silenced by what the first one reached. A wake can be
+    /// put off by one that happens to fall inside `ids`, for the rest of that
+    /// mark's ten minutes and no longer.
     fn due_in(&self, telling: Telling, ids: RangeInclusive<i64>, now: u64) -> Option<u64> {
         let busy = self.busy.filter(|mark| ids.contains(&mark.id));
         let idle = self.idle.filter(|mark| mark.id == *ids.start());
