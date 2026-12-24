@@ -514,14 +514,103 @@ fn a_server_that_never_answers_costs_two_seconds_once() {
     assert!(run() < Duration::from_secs(1));
 }
 
+/// `check` as Claude Code runs it where `entry` is its entrypoint.
+fn check_in(server: &TestServer, entry: &str) -> Ended {
+    let mut command = server.command(&["hook", "check"]);
+    command.env("CLAUDE_CODE_ENTRYPOINT", entry);
+    Hook::start(command, &input("PostToolUse", SESSION).to_string()).finish()
+}
+
 #[test]
-fn init_installs_the_hooks_only_when_asked() {
+fn check_says_once_that_the_hooks_do_the_waiting_and_only_where_they_do() {
+    let (server, remote) = conversation();
+    for entry in ["sdk-cli", "sdk-ts", "claude-vscode"] {
+        check_in(&server, entry).silent();
+    }
+    let said = context(&check_in(&server, "cli"));
+    assert!(said.contains("Run no `saneha wait`"), "{said}");
+    assert!(said.contains("did not type it"), "{said}");
+    check_in(&server, "cli").silent();
+
+    // A session in no channel is promised nothing, and is once it joins.
+    let other = serde_json::json!({"session_id": "other", "hook_event_name": "PostToolUse"});
+    let run = || {
+        let mut command = server.command(&["hook", "check"]);
+        command.env("CLAUDE_CODE_ENTRYPOINT", "cli");
+        Hook::start(command, &other.to_string()).finish()
+    };
+    run().silent();
+    join(&remote, "eager-delta", "gamma", Some("other"));
+    send(&remote, "eager-delta", "lead@here", "@gamma one");
+    let said = context(&run());
+    assert!(said.contains("Run no `saneha wait`") && said.contains("1 unread"));
+    assert_eq!(said.matches("did not type it").count(), 1, "{said}");
+}
+
+#[test]
+fn wait_rides_out_a_server_that_is_away_only_for_a_session_it_promised() {
+    let (server, _remote) = conversation();
+    let away = || {
+        let mut command = server.command(&["hook", "wait", "--timeout", "4"]);
+        command.env("SANEHA_URL", "http://127.0.0.1:1");
+        Hook::start(command, &input("Stop", SESSION).to_string())
+    };
+    let started = Instant::now();
+    away().finish().silent();
+    assert!(started.elapsed() < Duration::from_secs(3));
+
+    context(&check_in(&server, "cli"));
+    let mut waiting = away();
+    std::thread::sleep(SETTLE);
+    assert!(waiting.running(), "it is the only wait this session has");
+    // And it is the one waiter, so a second turn's end adds no other.
+    away().finish().silent();
+    assert!(waiting.running());
+    waiting.finish().silent();
+}
+
+#[test]
+fn plain_init_installs_claude_code_s_hooks_unless_they_were_refused() {
+    let server = TestServer::start();
+    let settings = server.home().join(".claude/settings.json");
+    let run = |args: &[&str]| support::stdout_of("init", &server.run(args));
+
+    // No Claude Code, no hooks, and no directory made for one.
+    run(&["init"]);
+    assert!(!server.home().join(".claude").exists());
+
+    std::fs::create_dir_all(server.home().join(".claude/skills")).expect("a harness");
+    run(&["init", "--dry-run"]);
+    assert!(!settings.exists());
+    assert!(run(&["init"]).contains("hooks installed"));
+    assert!(run(&["init"]).contains("hooks up to date"));
+
+    // A refusal outlasts the next init, and a dry run of one is not one.
+    run(&["init", "--no-hooks", "--dry-run"]);
+    assert!(run(&["init"]).contains("hooks up to date"));
+    run(&["init", "--no-hooks"]);
+    let after = server.run(&["init"]);
+    assert!(!support::stdout_of("init", &after).contains("hooks"));
+    assert!(String::from_utf8_lossy(&after.stderr).contains("--hooks puts them back"));
+    assert_eq!(std::fs::read_to_string(&settings).expect("read"), "{}\n");
+    assert!(run(&["init", "--hooks"]).contains("hooks updated"));
+    assert!(run(&["init"]).contains("hooks up to date"));
+
+    // Settings it cannot read are left alone, and the rest is still reported.
+    std::fs::write(&settings, "{ mine").expect("break it");
+    let refused = server.run(&["init"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stdout).contains("SKILL.md"));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("not valid JSON"));
+    assert_eq!(std::fs::read_to_string(&settings).expect("read"), "{ mine");
+}
+
+#[test]
+fn init_installs_the_hooks_once_and_takes_them_out() {
     let server = TestServer::start();
     std::fs::create_dir_all(server.home().join(".claude/skills")).expect("a harness");
     let settings = server.home().join(".claude/settings.json");
 
-    support::stdout_of("init", &server.run(&["init"]));
-    assert!(!settings.exists());
     support::stdout_of("dry run", &server.run(&["init", "--hooks", "--dry-run"]));
     assert!(!settings.exists());
 

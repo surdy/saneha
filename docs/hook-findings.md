@@ -78,8 +78,7 @@ nothing. The waiter was then gone, and nothing replaced it.
 
 ## What follows
 
-The hooks work in an interactive session, and can be used with `saneha init
---hooks`. The two things that held them back are settled: a wake is limited to
-messages for the agent woken, and a wait has outlasted a night. Whether plain
-`init` installs them, and the skill drops the loop for Claude Code, is now a
-decision and not a question of evidence.
+The hooks work in an interactive session. The two things that held them back are settled: a wake is limited to
+messages for the agent woken, and a wait has outlasted a night. So
+since 0.9.0 plain `saneha init` installs them, and a hook tells the agent to run
+no wait. The skill keeps the loop for a session that was not told.

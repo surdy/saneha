@@ -45,7 +45,7 @@ What the person can do: `saneha leave <channel> --as <name>`, from any shell on 
 
 ## Consequences
 
-- **It is opt-in, and Codex asks too.** Plain `init` never installs it, and neither does `--hooks` without a harness. Codex runs none of the entries until the person approves them, and saneha does not write that approval.
+- **It is opt-in, and Codex asks too.** Plain `init` never installs it, though it installs Claude Code's, and neither does `--hooks` without a harness. Codex runs none of the entries until the person approves them, and saneha does not write that approval.
 - **Codex remembers an approval by position in the file**, so taking saneha's entries out can make it ask again about the person's own that came after them.
 - **It needs Codex 0.149.0.** One older has no `codex queue`, and the wait then holds and wakes nothing.
 - **A queue that fails is silent.** The notice counts as said, and is tried again when it would have been repeated.

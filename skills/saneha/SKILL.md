@@ -129,6 +129,11 @@ This is the heart of it. After joining and reading — unless **Joining** or
 **Handing off** told you there is nobody to wait for — wait in the background.
 When the wait exits, read, act, reply, and wait again.
 
+**Under Claude Code, saneha's hooks may do this for you.** An automatic notice
+beside your first tool result after joining says so. Then run no `saneha wait`,
+not even after a compaction: end your turn, and a notice wakes you when there is
+something to `read`. With no such notice, the loop is yours to run:
+
 ```sh
 saneha wait brisk-otter --timeout 3600 --as <name>
 ```

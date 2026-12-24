@@ -650,7 +650,8 @@ cargo install --git https://github.com/surdy/saneha --tag v0.3.0
 Upgrading later is the same again with a newer tag, and then `saneha init` —
 which is a no-op unless the pointer moved, and says so. Nothing else carries
 over from release to release: the saved address stays, and `init` without
-`--url` leaves it alone.
+`--url` leaves it alone. Since 0.9.0 it also adds Claude Code's hooks, unless
+`saneha init --no-hooks` was run there.
 
 You will be told when there is a release to install. `saneha join` compares this
 binary's version against the one the server reports on `/health` and says so

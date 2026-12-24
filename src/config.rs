@@ -44,6 +44,11 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
 
+    /// `false` once `init --no-hooks` was asked for, so that the next plain
+    /// `init` does not put Claude Code's hooks back (ADR-0013).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hooks: Option<bool>,
+
     /// Anything a newer saneha wrote, carried through a rewrite untouched.
     #[serde(flatten)]
     pub rest: serde_json::Map<String, serde_json::Value>,
@@ -102,13 +107,28 @@ pub fn read(path: &Path) -> Result<Config> {
 }
 
 /// Writes the URL into the file, keeping everything else that was in it.
+pub fn set_url(path: &Path, url: &str) -> Result<()> {
+    change(path, |config| config.url = Some(url.to_string()))
+}
+
+/// Records whether plain `init` may install hooks. That it may is the default
+/// and is written as nothing, so a machine nobody refused on gets no file.
+pub fn allow_hooks(path: &Path, allowed: bool) -> Result<()> {
+    let wanted = (!allowed).then_some(false);
+    if read(path)?.hooks == wanted {
+        return Ok(());
+    }
+    change(path, |config| config.hooks = wanted)
+}
+
+/// Changes the file, keeping everything the change does not touch.
 ///
 /// The write is a temporary file and a rename, for the reason `skill::install`
 /// gives: a truncate interrupted halfway leaves a file that parses as nothing
 /// and points every later command at no server at all.
-pub fn set_url(path: &Path, url: &str) -> Result<()> {
+fn change(path: &Path, with: impl FnOnce(&mut Config)) -> Result<()> {
     let mut config = read(path)?;
-    config.url = Some(url.to_string());
+    with(&mut config);
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)

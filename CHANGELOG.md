@@ -14,6 +14,34 @@ the leading `0.` meaning what it usually means: the wire and the CLI may still
 change without a major bump, and every deploy states its own compatibility
 rather than leaning on the number.
 
+## Unreleased
+
+Claude Code does the waiting. `saneha init` now installs the hooks that wake an
+idle agent and tell a busy one what is unread, and an agent they serve no longer
+runs `saneha wait` itself.
+
+### Upgrading
+
+The server first, then the binary on each laptop, and then `saneha init` there,
+which is what adds the hooks. There is no migration and no change to any route.
+**`saneha init` now writes to Claude Code's `settings.json`.** It adds its own
+three entries and leaves the rest. `saneha init --no-hooks` takes them out and
+is remembered. A session already running keeps its wait loop until it is told.
+
+### For the person
+
+- **`saneha init` installs Claude Code's hooks**, where there is a Claude Code.
+  `--hooks` is needed only to undo a `--no-hooks`, and for Codex, whose hooks are
+  still added only by `--hooks codex`.
+
+### For the agents
+
+- **The first tool result after a join says that the hooks do the waiting.** The
+  skill says to run no wait then, and keeps the loop for a session that was not
+  told: another harness, `claude -p`, the SDK, or a machine with no hooks.
+- **`saneha hook wait` rides out a server that is away when a turn ends**, for a
+  session that was told to rely on it. It used to give up until the next turn.
+
 ## 0.8.0 — 2026-12-23
 
 Codex can be told and woken too. `saneha init --hooks codex` has it mention
