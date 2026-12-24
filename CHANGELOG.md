@@ -14,7 +14,7 @@ the leading `0.` meaning what it usually means: the wire and the CLI may still
 change without a major bump, and every deploy states its own compatibility
 rather than leaning on the number.
 
-## Unreleased
+## 0.8.0 — 2026-12-23
 
 Codex can be told and woken too. `saneha init --hooks codex` has it mention
 unread messages while an agent is busy and start a turn when it is idle. It was
