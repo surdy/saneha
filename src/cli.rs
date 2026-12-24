@@ -457,12 +457,37 @@ pub struct HookWaitArgs {
 pub fn run() -> Result<ExitCode> {
     match Cli::try_parse() {
         Ok(cli) => execute(cli),
-        Err(err) if err.use_stderr() && std::env::args_os().nth(1) == Some("hook".into()) => {
+        Err(err) if err.use_stderr() && is_under_hook(std::env::args_os().skip(1)) => {
             let _ = err.print();
             Ok(ExitCode::FAILURE)
         }
         Err(err) => err.exit(),
     }
+}
+
+/// Whether the verb of a command line that did not parse is `hook`: the first
+/// word that is neither a global flag nor the value of one.
+fn is_under_hook(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    use clap::CommandFactory;
+
+    let cli = Cli::command();
+    let takes_a_value = |flag: &str| {
+        cli.get_arguments()
+            .any(|arg| arg.get_long() == Some(flag) && arg.get_action().takes_values())
+    };
+    let mut args = args.peekable();
+    while let Some(arg) = args.next() {
+        let arg = arg.to_string_lossy();
+        if !arg.starts_with('-') {
+            return arg == "hook";
+        }
+        // `--as=x` is one word, and is not the name of any flag here. A flag
+        // whose value was forgotten is followed by another flag.
+        if arg.strip_prefix("--").is_some_and(takes_a_value) {
+            args.next_if(|value| !value.to_string_lossy().starts_with('-'));
+        }
+    }
+    false
 }
 
 /// Runs an already-parsed command line.
@@ -1828,11 +1853,41 @@ fn home() -> Option<PathBuf> {
 /// output, so anything explaining that identity goes here instead. A closed
 /// standard error is not worth failing over.
 fn warn(line: &str) {
+    let _ = try_warn(line);
+}
+
+/// The same, answering whether it was written, for the caller that would
+/// otherwise record having said it.
+fn try_warn(line: &str) -> std::io::Result<()> {
     use std::io::Write;
 
-    let stderr = std::io::stderr();
-    let mut err = stderr.lock();
-    let _ = writeln!(err, "saneha: {line}");
+    writeln!(std::io::stderr().lock(), "saneha: {line}")
+}
+
+/// Whether standard error goes nowhere. A script that ends a command in
+/// `2>/dev/null` has been told nothing, though every write succeeded.
+fn stderr_is_discarded() -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsFd;
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+        let device = |metadata: std::fs::Metadata| {
+            (metadata.file_type().is_char_device()).then(|| metadata.rdev())
+        };
+        let stderr = std::io::stderr()
+            .as_fd()
+            .try_clone_to_owned()
+            .and_then(|fd| std::fs::File::from(fd).metadata());
+        match (stderr, std::fs::metadata("/dev/null")) {
+            (Ok(stderr), Ok(null)) => device(stderr).is_some_and(|it| device(null) == Some(it)),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
 }
 
 /// How long a verb that has already done its work will wait to find out
@@ -1854,29 +1909,55 @@ const UNREAD_BUDGET: Duration = Duration::from_secs(2);
 ///
 /// One page of messages is all it asks for, however far behind the caller is:
 /// paging through the rest would be slowest exactly when there is most to say.
+///
+/// Having said it, it leaves word for Claude Code's hooks, which would
+/// otherwise say the same thing beside the same tool result. That comes out of
+/// what is left of the budget, and only once the line is out: a line that was
+/// never said must not quiet the one that would have been.
 fn say_if_unread(
     remote: &Remote,
     channel: &str,
     caller: Caller,
     look: impl FnOnce(&Remote) -> Option<Participant> + Send + 'static,
 ) {
-    let (tell, told) = std::sync::mpsc::channel();
-    let (remote, channel) = (remote.clone(), channel.to_string());
-    let asking = std::thread::Builder::new().spawn(move || {
-        let line = look(&remote).and_then(|me| {
-            let page = remote
-                .messages(&channel, me.read_cursor, DEFAULT_MESSAGE_LIMIT)
-                .ok()?;
-            unread_line(&channel, &caller, &me, &page)
-        });
-        let _ = tell.send(line);
+    let started = Instant::now();
+    let (remote, asked) = (remote.clone(), channel.to_string());
+    let found = within(UNREAD_BUDGET, move || {
+        let me = look(&remote)?;
+        let page = remote
+            .messages(&asked, me.read_cursor, DEFAULT_MESSAGE_LIMIT)
+            .ok()?;
+        let (line, newest) = unread_line(&asked, &caller, &me, &page)?;
+        Some((line, newest, me))
     });
-    if asking.is_err() {
+    let Some(Some((line, newest, me))) = found else {
         return;
+    };
+    let said = try_warn(&line).is_ok() && !stderr_is_discarded();
+    // A backlog of `500+` names no newest message, so there is none to record
+    // and the hook speaks as well. It is the better notice of the two there:
+    // the server counts the whole backlog, so it has what this line lacks.
+    if let (true, Some(newest)) = (said, newest) {
+        let channel = channel.to_string();
+        within(UNREAD_BUDGET.saturating_sub(started.elapsed()), move || {
+            hook::told_by_a_verb(&channel, &me, newest);
+        });
     }
-    if let Ok(Some(line)) = told.recv_timeout(UNREAD_BUDGET) {
-        warn(&line);
-    }
+}
+
+/// What `work` answers, or nothing when it takes longer than `limit`, in which
+/// case it is left to end with the process.
+fn within<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let _ = tell.send(work());
+        })
+        .ok()?;
+    told.recv_timeout(limit).ok()
 }
 
 /// The caller's own row among the participants, or nothing when it is not in
@@ -1900,14 +1981,16 @@ fn own_row(channel: &str, caller: &Caller, participants: &[Participant]) -> Opti
 ///
 /// The command it ends in is one that reads as `me`: it carries `--as` unless
 /// a bare `saneha read` would find this participant by itself (ADR-0010).
+///
+/// With it comes the id of the latest, where there is one to name.
 fn unread_line(
     channel: &str,
     caller: &Caller,
     me: &Participant,
     page: &[Message],
-) -> Option<String> {
-    let what = if page.len() >= DEFAULT_MESSAGE_LIMIT {
-        format!("{DEFAULT_MESSAGE_LIMIT}+ unread in {channel}")
+) -> Option<(String, Option<i64>)> {
+    let (unread, latest) = if page.len() >= DEFAULT_MESSAGE_LIMIT {
+        (format!("{DEFAULT_MESSAGE_LIMIT}+"), None)
     } else {
         let unread: Vec<&Message> = page
             .iter()
@@ -1916,21 +1999,14 @@ fn unread_line(
             })
             .collect();
         let latest = unread.last()?;
-        format!(
-            "{} unread in {channel}, latest #{} from {}",
-            unread.len(),
-            latest.id,
-            latest.from.as_deref().unwrap_or("unknown"),
-        )
+        let latest = (latest.id, latest.from.as_deref());
+        (unread.len().to_string(), Some(latest))
     };
     let found_bare =
         !caller.name_given && (looks_itself_up(caller) || caller.identity() == me.identity);
-    let named = if found_bare {
-        String::new()
-    } else {
-        format!(" --as {}", me.name)
-    };
-    Some(format!("{what} — saneha read {channel}{named}"))
+    let named = (!found_bare).then_some(me.name.as_str());
+    let line = hook::pointer(channel, &unread, latest, named);
+    Some((line, latest.map(|(id, _)| id)))
 }
 
 /// The `list` output: aligned columns, purpose last so it can run long.

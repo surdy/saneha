@@ -119,7 +119,7 @@ Bringing an idle participant back to a channel to read. Waiting is what a partic
 _Avoid_: notify, ping, interrupt, trigger
 
 **Notice**:
-What a harness hook shows an agent when something is unread: the channel, how many, the newest and who wrote it, and the `read` to run. It is not the message, and it moves no read cursor.
+What a harness hook, or a verb that was about something else, shows an agent when something is unread: the channel, how many, the newest and who wrote it, and the `read` to run. It is not the message, and it moves no read cursor.
 _Avoid_: alert, notification, reminder
 
 **Nudge**:

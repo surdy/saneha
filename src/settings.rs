@@ -136,9 +136,12 @@ fn save(path: &Path, settings: &Value) -> Result<()> {
 }
 
 /// Removes every handler that is saneha's, whatever event it is under, and
-/// answers whether there was one. A group or a list this empties goes too, so
-/// that an install and a removal leave what was there before; one that was
-/// already empty, or a group that says anything besides its handlers, stays.
+/// answers whether there was one.
+///
+/// A group this empties goes too, unless it says something besides its
+/// handlers, and then so does the event list, if that group was all of it. Two
+/// lists stay: one with nothing taken out of it, and one whose group carries
+/// the [`FOUND_EMPTY`] mark, which was an empty list before saneha.
 fn strip(settings: &mut Value) -> Result<bool> {
     let settings = settings
         .as_object_mut()
@@ -157,13 +160,17 @@ fn strip(settings: &mut Value) -> Result<bool> {
     };
     let mut changed = false;
     let mut emptied = Vec::new();
+    let mark = json!(FOUND_EMPTY);
     for (event, groups) in hooks.iter_mut() {
         let groups = groups
             .as_array_mut()
             .ok_or_else(|| anyhow!("its \"hooks\" has a {event} that is not a list"))?;
         let before = groups.len();
+        let mut found_empty = false;
         groups.retain_mut(|group| {
-            let alone = group.as_object().is_some_and(|group| group.len() == 1);
+            let marked = group.get("matcher") == Some(&mark);
+            let says = if marked { 2 } else { 1 };
+            let alone = group.as_object().is_some_and(|group| group.len() == says);
             let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
                 return true;
             };
@@ -171,9 +178,11 @@ fn strip(settings: &mut Value) -> Result<bool> {
             handlers.retain(|handler| !ours(handler));
             let took = handlers.len() < had;
             changed |= took;
-            !(took && alone && handlers.is_empty())
+            let gone = took && alone && handlers.is_empty();
+            found_empty |= gone && marked;
+            !gone
         });
-        if groups.is_empty() && before > 0 {
+        if groups.is_empty() && before > 0 && !found_empty {
             emptied.push(event.clone());
         }
     }
@@ -185,6 +194,13 @@ fn strip(settings: &mut Value) -> Result<bool> {
     }
     Ok(changed)
 }
+
+/// The matcher put on a group that goes into an event list that was there and
+/// empty, so that [`strip`] can put the empty list back. The file is all that
+/// an install and a removal share, so the mark has to be in it, and this one
+/// means nothing to Claude Code: an empty matcher is documented to match what
+/// an absent one does, and to be ignored by the events that take none.
+const FOUND_EMPTY: &str = "";
 
 /// Adds what is missing, and answers whether anything was.
 fn merge(settings: &mut Value, command: &str) -> Result<bool> {
@@ -198,6 +214,7 @@ fn merge(settings: &mut Value, command: &str) -> Result<bool> {
         .ok_or_else(|| anyhow!("its \"hooks\" is not an object"))?;
 
     for (event, verb) in HOOKS {
+        let found_empty = hooks.get(*event) == Some(&json!([]));
         let groups = hooks
             .entry(*event)
             .or_insert_with(|| json!([]))
@@ -220,6 +237,9 @@ fn merge(settings: &mut Value, command: &str) -> Result<bool> {
                         handler[&key] = value;
                     }
                 }
+            }
+            None if found_empty => {
+                groups.push(json!({"matcher": FOUND_EMPTY, "hooks": [handler_for(verb, command)]}))
             }
             None => groups.push(json!({"hooks": [handler_for(verb, command)]})),
         }
@@ -249,6 +269,9 @@ fn handler_for(verb: &str, binary: &str) -> Map<String, Value> {
     handler
 }
 
+/// The script of an installed entry. [`recognised`] knows one by being exactly
+/// this, so when this is reworded after a release, the released wording has to
+/// be kept there too, or `init` will neither upgrade nor remove it.
 fn guarded(verb: &str) -> String {
     format!(
         "\"$0\" hook {verb} --help </dev/null >/dev/null 2>&1 || exit 0; exec \"$0\" hook {verb}"
@@ -263,31 +286,102 @@ enum Form {
 }
 
 /// Whether a handler runs `saneha hook <verb>` and nothing else, and who wrote
-/// it. A shell string that does more than that is somebody's own script: it is
-/// not this module's to edit or to remove.
+/// it. Anything that does more than that, or that runs something merely named
+/// like it, is somebody's own: it is not this module's to edit or to remove.
 fn recognised(handler: &Value, verb: &str) -> Option<Form> {
-    let is_saneha =
-        |path: &str| Path::new(path).file_stem().and_then(|stem| stem.to_str()) == Some("saneha");
     let command = handler.get("command")?.as_str()?;
-    if let Some(args) = handler.get("args") {
-        let args: Vec<&str> = args
-            .as_array()?
-            .iter()
-            .map(Value::as_str)
-            .collect::<Option<_>>()?;
-        let ours = match args.as_slice() {
-            ["hook", given] => is_saneha(command) && *given == verb,
-            // By how the script ends, so a guard reworded later is still ours.
-            ["-c", script, binary] => {
-                is_saneha(binary) && script.ends_with(&format!("exec \"$0\" hook {verb}"))
-            }
-            _ => false,
+    let Some(args) = handler.get("args") else {
+        let words = plain_words(command)?;
+        let run = words.iter().position(|word| !word.assigns)?;
+        let [binary, hook, given] = &words[run..] else {
+            return None;
         };
-        return ours.then_some(Form::Written);
+        let ours = is_saneha(&binary.text) && hook.text == "hook" && given.text == verb;
+        return ours.then_some(Form::ByHand);
+    };
+    let args: Vec<&str> = args
+        .as_array()?
+        .iter()
+        .map(Value::as_str)
+        .collect::<Option<_>>()?;
+    let ours = match args.as_slice() {
+        ["hook", given] => is_saneha(command) && *given == verb,
+        // Nobody else writes that script, so it is ours whatever the binary it
+        // was given is called, `saneha-dev` say.
+        ["-c", script, _] => command == "/bin/sh" && *script == guarded(verb),
+        _ => false,
+    };
+    ours.then_some(Form::Written)
+}
+
+/// By the whole file name: `saneha.sh` is a script around it, not it.
+fn is_saneha(path: &str) -> bool {
+    Path::new(path).file_name() == Some("saneha".as_ref())
+}
+
+/// One word of a shell string, without its quotes.
+#[derive(Default)]
+struct Word {
+    text: String,
+    /// Whether it is `NAME=value`, were it to come before the command. To a
+    /// shell it is not when any of `NAME=` is quoted.
+    assigns: bool,
+    /// Whether a quote or a backslash came before any `=`.
+    quoted: bool,
+}
+
+impl Word {
+    fn quote(&mut self) {
+        self.quoted |= !self.assigns;
     }
-    let bare = command.replace(['"', '\''], "");
-    let alone = !bare.contains([';', '|', '&', '\n']);
-    (alone && bare.trim().ends_with(&format!("saneha hook {verb}"))).then_some(Form::ByHand)
+
+    fn push(&mut self, c: char) {
+        self.assigns |= c == '=' && !self.quoted && is_a_name(&self.text);
+        self.text.push(c);
+    }
+}
+
+fn is_a_name(name: &str) -> bool {
+    !name.starts_with(|c: char| c.is_ascii_digit())
+        && !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The words of a shell string that is one simple command, unquoted but not
+/// expanded, or `None` when it is more than that: a second command, a
+/// redirection, a substitution, or a quote left open.
+fn plain_words(line: &str) -> Option<Vec<Word>> {
+    let mut words = Vec::new();
+    let mut word: Option<Word> = None;
+    let mut quote = None;
+    let mut chars = line.trim_matches([' ', '\t', '\n']).chars().peekable();
+    while let Some(c) = chars.next() {
+        let substitutes = c == '`' || (c == '$' && chars.peek() == Some(&'('));
+        match (quote, c) {
+            (Some(open), _) if c == open => quote = None,
+            (Some('\''), _) => word.get_or_insert_default().push(c),
+            _ if substitutes => return None,
+            (Some(_), '\\') if !matches!(chars.peek(), Some('"' | '\\' | '$' | '`')) => {
+                word.get_or_insert_default().push(c);
+            }
+            (_, '\\') => {
+                let word = word.get_or_insert_default();
+                word.quote();
+                word.push(chars.next()?);
+            }
+            (Some(_), _) => word.get_or_insert_default().push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                word.get_or_insert_default().quote();
+            }
+            (None, ';' | '|' | '&' | '<' | '>' | '(' | ')' | '\n') => return None,
+            // Blanks as the shell has them, and not every space Unicode has.
+            (None, ' ' | '\t') => words.extend(word.take()),
+            (None, _) => word.get_or_insert_default().push(c),
+        }
+    }
+    words.extend(word);
+    quote.is_none().then_some(words)
 }
 
 /// Writes beside the file and renames onto it, so a crash leaves the old
@@ -474,6 +568,115 @@ mod tests {
         let kept = &read(&path)["hooks"]["PostToolBatch"][0]["hooks"];
         assert_eq!(kept.as_array().map(Vec::len), Some(1));
         assert_eq!(kept[0]["command"], "tidy up; saneha hook check");
+    }
+
+    /// Each of these was once taken for saneha's own, and removed or rewritten.
+    #[test]
+    fn what_only_looks_like_saneha_s_is_left_alone() {
+        let export = "export SANEHA_URL=http://other; exec \"$0\" hook check";
+        for theirs in [
+            json!({"type": "command", "command": "echo saneha hook check"}),
+            json!({"type": "command", "command": "/opt/pre-saneha hook check"}),
+            json!({"type": "command", "command": "/usr/local/bin/saneha.sh",
+                   "args": ["hook", "check"]}),
+            json!({"type": "command", "command": "/bin/sh",
+                   "args": ["-c", export, "/opt/x/saneha"]}),
+            json!({"type": "command", "command": "/opt/bin/saneha.sh hook check"}),
+            json!({"type": "command", "command": "saneha hook check > /tmp/log"}),
+            json!({"type": "command", "command": "saneha hook check || true"}),
+        ] {
+            let (_directory, path) = directory();
+            let before = json!({"hooks": {"PostToolUse": [{"hooks": [theirs]}]}});
+            std::fs::write(&path, before.to_string()).expect("seed");
+            assert_eq!(
+                remove(&path, false).expect("remove").action,
+                Action::UpToDate,
+                "{theirs}"
+            );
+            assert_eq!(read(&path), before);
+
+            // An install puts its own beside it, and takes only that out.
+            install(&path, BINARY, false).expect("install");
+            let groups = read(&path)["hooks"]["PostToolUse"].clone();
+            assert_eq!(groups[0], before["hooks"]["PostToolUse"][0], "{theirs}");
+            assert_eq!(groups.as_array().map(Vec::len), Some(2), "{theirs}");
+            remove(&path, false).expect("remove");
+            assert_eq!(read(&path), before);
+        }
+    }
+
+    #[test]
+    fn a_binary_by_another_name_is_installed_once_and_removed() {
+        let (_directory, path) = directory();
+        install(&path, "/opt/bin/saneha-dev", false).expect("install");
+        let bytes = std::fs::read(&path).expect("the settings");
+        assert_eq!(
+            install(&path, "/opt/bin/saneha-dev", false)
+                .expect("again")
+                .action,
+            Action::UpToDate
+        );
+        assert_eq!(std::fs::read(&path).expect("the settings"), bytes);
+        remove(&path, false).expect("remove");
+        assert_eq!(read(&path), json!({}));
+    }
+
+    #[test]
+    fn a_shell_string_is_ours_only_as_one_plain_command() {
+        let ours = |command: &str| recognised(&json!({"command": command}), "check").is_some();
+        for command in [
+            "saneha hook check",
+            " A=1 _B='x; y' \"$HOME/my bin/saneha\"  hook 'check' ",
+            "/a\\ b/saneha hook check",
+        ] {
+            assert!(ours(command), "{command}");
+        }
+        for command in [
+            "",
+            "A=1",
+            "saneha hook",
+            "saneha hook wait",
+            "saneha hook check --bogus",
+            "saneha --as x hook check",
+            "1A=1 saneha hook check",
+            "\"A=1\" saneha hook check",
+            "A\\=1 saneha hook check",
+            "saneha\u{a0}hook\u{a0}check",
+            "\u{a0}saneha hook check",
+            "'saneha hook check'",
+            "\"$(evil)/saneha\" hook check",
+            "A=`evil` saneha hook check",
+            "tidy\nsaneha hook check",
+            "'/a/saneha hook check",
+        ] {
+            assert!(!ours(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_removal_leaves_the_empty_lists_an_install_found_and_no_others() {
+        let (_directory, path) = directory();
+        // `PostToolUse` is not there, so its list is saneha's and goes.
+        let theirs = json!({"hooks": {"PostToolUseFailure": [], "Stop": [], "PreToolUse": []}});
+        std::fs::write(&path, theirs.to_string()).expect("seed");
+        install(&path, BINARY, false).expect("install");
+        assert_eq!(
+            install(&path, BINARY, false).expect("again").action,
+            Action::UpToDate
+        );
+        remove(&path, false).expect("remove");
+        assert_eq!(read(&path), theirs);
+
+        // A matcher that says something is the person's, and keeps its group.
+        let matched = json!({"hooks": {"PostToolUse": [
+            {"matcher": "Bash", "hooks": [{"command": "saneha hook check"}]}
+        ]}});
+        std::fs::write(&path, matched.to_string()).expect("seed");
+        remove(&path, false).expect("remove");
+        assert_eq!(
+            read(&path),
+            json!({"hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": []}]}})
+        );
     }
 
     #[test]
