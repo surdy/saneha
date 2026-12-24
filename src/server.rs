@@ -655,7 +655,13 @@ async fn list_channels(
     State(serving): State<Arc<Serving>>,
     ApiQuery(query): ApiQuery<ChannelQuery>,
 ) -> Result<Json<ChannelList>, Failure> {
-    let channels = serving.store.list_channels(query.as_identity.as_deref())?;
+    let mut channels = serving.store.list_channels(query.as_identity.as_deref())?;
+    let overdue = serving
+        .store
+        .channels_overdue(serving.options.overdue_after_minutes)?;
+    for channel in &mut channels {
+        channel.overdue = overdue.contains(&channel.name);
+    }
     Ok(Json(ChannelList { channels }))
 }
 

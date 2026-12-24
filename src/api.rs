@@ -104,6 +104,11 @@ pub struct Channel {
     /// and missing when there is not, and there is nothing else it can be.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_cursor: Option<i64>,
+    /// Whether an agent that is present here has a message overdue (ADR-0014),
+    /// for the viewer to mark in its channel list. Only `GET /channels` works
+    /// it out. Everywhere else, and where nothing is, it is left out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overdue: bool,
 }
 
 /// The query of `GET /channels`. `as` names an identity whose read cursor
@@ -301,8 +306,14 @@ pub struct Overdue {
     /// joins again.
     pub away: bool,
     pub read_cursor: i64,
+    /// How many the server counted. It looks only at the newest messages
+    /// waiting on each recipient, so with `more` this is "or more".
     pub count: usize,
-    /// The first of them, and how many seconds ago it was written.
+    /// Whether older messages were waiting that were not looked at, any of
+    /// which may be another of these. `newest` is exact either way.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more: bool,
+    /// The first of those counted, and how many seconds ago it was written.
     pub oldest: i64,
     pub oldest_age: u64,
     /// The last of them, and how many seconds ago it was written.

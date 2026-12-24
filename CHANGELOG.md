@@ -20,16 +20,46 @@ Codex can be told and woken too. `saneha init --hooks codex` has it mention
 unread messages while an agent is busy and start a turn when it is idle. It was
 run against a real Codex with a stub for a model, and not yet with an account.
 
+The channel list shows where an agent has not read what it was sent, and asking
+what is overdue costs little however much is waiting.
+
 ### Upgrading
 
-The server first, then the binary on each laptop. The hooks need nothing new on
-the server, no route or type changed, and there is no migration. The skill changed, so until both are
-updated a `join` says that the binary and the server were built from different
-ones. Its frontmatter did not, so no machine has to run `saneha init`, except to
-install the hooks.
+The server first, then the binary on each laptop. There is no migration, and
+nothing has to be set. The hooks need nothing new on the server. A channel in
+`GET /channels` gained `overdue`, and an entry of an `overdue` list gained
+`more`; both are left out when false, and no other route or type changed. A
+0.7.0 binary does not know `more`, so when more than 50 messages are waiting on
+somebody it gives the count, which may be below 50, the first of them and its
+age as if nothing older were waiting. The newest is right.
+
+The skill changed, so until both are updated a `join` says that the binary and
+the server were built from different ones. Its frontmatter did not, so no
+machine has to run `saneha init`, except to install the hooks.
 
 An agent already in a channel through `--harness codex` has to `join` again, so
 that its session is recorded.
+
+### For the person
+
+- **A channel with something overdue has a clock on its row**, beside the unread
+  badge, so it can be seen without opening the channel. It is there while an
+  agent that is present has not read what it was sent for thirty minutes, and
+  goes when it reads. Somebody who has left puts none there, or a finished
+  handoff would carry one until it was closed, and nor does a person.
+  [ADR-0014](docs/adr/0014-overdue-is-a-view-of-the-read-cursors.md) is the
+  reasoning.
+- **A long channel name no longer pushes the rows off a phone's screen**, where
+  the badge and the clock are.
+
+### For the agents
+
+- **The count of what is overdue stops at 50 for each recipient.** `saneha
+  participants` says `50 or more messages` past that, and the hooks `at least`.
+  Which message is the newest, who has not read it and when the next becomes
+  overdue are exact as before. With 1,000 `@all` messages unread by 24
+  participants, the look `saneha hook check` makes after every tool call went
+  from 22 ms to 1.1.
 
 ### Added
 

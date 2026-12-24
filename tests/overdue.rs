@@ -321,6 +321,139 @@ fn check_tells_the_sender_once_and_nobody_else() {
     assert!(!check(&server).contains("still unread"));
 }
 
+/// What is counted is bounded, and past the bound every surface says "or
+/// more". Which is the newest is not bounded.
+#[test]
+fn a_long_backlog_is_counted_only_so_far_and_says_so() {
+    let (server, remote) = conversation();
+    let ids: Vec<i64> = (0..51)
+        .map(|at| send(&remote, "lead", &format!("@receiver {at}")))
+        .collect();
+    let (first, last) = (ids[0], ids[50]);
+    age(&server, last, THRESHOLD);
+    age(&server, first, THRESHOLD * 4);
+    let due = || {
+        let list = remote.participant_list("eager-delta").expect("list");
+        let one = list.overdue.into_iter().next().expect("one");
+        (one.count, one.more, one.oldest, one.newest)
+    };
+    assert_eq!(due(), (50, true, ids[1], last));
+    let listing = stdout_of(
+        "saneha participants",
+        &server.run(&["participants", "eager-delta"]),
+    );
+    assert!(
+        listing.ends_with(&format!(
+            "receiver@here has not read 50 or more messages sent to them, the last #{last} 30m ago"
+        )),
+        "{listing}"
+    );
+    let said = check(&server);
+    assert!(said.contains("as are at least 49 before it"), "{said}");
+    assert_eq!(check(&server), "");
+
+    // At the bound exactly there is nothing more, and nothing is hedged.
+    read_to(&remote, "receiver", first);
+    assert_eq!(due(), (50, false, ids[1], last));
+}
+
+/// The sender's own message can be further back than what is counted, behind
+/// what others sent since. It is overdue all the same, so it is said, and it
+/// does not stop being so and be said again as more arrives.
+#[test]
+fn a_message_buried_under_what_others_sent_is_still_overdue_and_said_once() {
+    let (server, remote) = conversation();
+    let bury = |count: usize| {
+        let mut id = 0;
+        for at in 0..count {
+            id = send(&remote, "other", &format!("@receiver {at}"));
+        }
+        age(&server, id, THRESHOLD);
+    };
+    let mine = send(&remote, "lead", "@receiver the one that matters");
+    send(&remote, "lead", "@other not theirs");
+    bury(60);
+    let line =
+        format!("your #{mine} in eager-delta, to receiver@here, is still unread after 30m —");
+    let said = check(&server);
+    assert!(said.contains(&line), "{said}");
+
+    for _ in 0..2 {
+        bury(5);
+        // Those are unread to nobody but the receiver, so what the sender has
+        // unread is announced and what it has overdue is not.
+        let said = check(&server);
+        assert!(!said.contains("still unread"), "{said}");
+        let path = format!("/sessions/{SESSION}/unread");
+        let body = server.raw("GET", &path, b"").1;
+        let body: serde_json::Value = serde_json::from_str(&body).expect("JSON");
+        let due = &body["channels"][0]["overdue"];
+        assert_eq!(due[0]["recipient"], "receiver@here");
+        assert_eq!(
+            (&due[0]["newest"], &due[0]["more"]),
+            (&mine.into(), &true.into())
+        );
+    }
+
+    read_to(&remote, "receiver", mine);
+    let body = server
+        .raw("GET", &format!("/sessions/{SESSION}/unread"), b"")
+        .1;
+    assert!(!body.contains("receiver@here"), "{body}");
+}
+
+/// What the viewer marks in its channel list: an agent that is present and
+/// has not read. It is asked of the list, and of nothing else.
+#[test]
+fn the_channel_list_says_where_an_agent_that_is_present_has_something_overdue() {
+    let (server, remote) = conversation();
+    remote
+        .create_channel(Some("calm-heron"), None)
+        .expect("create");
+    let marked = || -> Vec<String> {
+        let listed = remote
+            .list_channels(None)
+            .expect("the channels")
+            .into_iter();
+        listed.filter(|c| c.overdue).map(|c| c.name).collect()
+    };
+    let here = ["eager-delta".to_string()];
+
+    // Its own message is in front of what it has not read.
+    let own = send(&remote, "receiver", "@all starting");
+    read_to(&remote, "lead", own);
+    read_to(&remote, "other", own);
+    let id = send(&remote, "lead", "@receiver are you there");
+    age(&server, id, THRESHOLD - 60);
+    assert!(marked().is_empty());
+    age(&server, id, THRESHOLD);
+    assert_eq!(marked(), here);
+    read_to(&remote, "receiver", id);
+    assert!(marked().is_empty(), "a read ends it");
+
+    // Somebody who left is not coming back to read it.
+    let id = send(&remote, "lead", "@receiver over to you");
+    age(&server, id, THRESHOLD);
+    assert_eq!(marked(), here);
+    remote.leave("eager-delta", "receiver@here").expect("leave");
+    assert!(marked().is_empty());
+    assert_eq!(overdue(&remote), [receiver(true, 1, id)]);
+
+    // A person has a badge for it.
+    join_in(&remote, "surdy", "web", saneha::api::VIEWER_HARNESS, None);
+    let id = send(&remote, "lead", "@surdy it is done");
+    age(&server, id, THRESHOLD);
+    assert!(marked().is_empty());
+
+    let id = send(&remote, "lead", "@other and you");
+    age(&server, id, THRESHOLD);
+    assert_eq!(marked(), here);
+    remote
+        .close_channel("eager-delta", "lead@here")
+        .expect("close");
+    assert!(marked().is_empty(), "a closed channel has nothing overdue");
+}
+
 #[test]
 fn unread_and_overdue_are_said_together_and_neither_quiets_the_other() {
     let (server, remote) = conversation();
