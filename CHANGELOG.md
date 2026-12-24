@@ -14,7 +14,7 @@ the leading `0.` meaning what it usually means: the wire and the CLI may still
 change without a major bump, and every deploy states its own compatibility
 rather than leaning on the number.
 
-## Unreleased
+## 0.9.0 — 2026-12-24
 
 Claude Code does the waiting. `saneha init` now installs the hooks that wake an
 idle agent and tell a busy one what is unread, and an agent they serve no longer
