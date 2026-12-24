@@ -255,6 +255,7 @@ fn a_server_asked_to_close_quiet_channels_does_so_as_it_starts() {
     let server = TestServer::start_with(
         saneha::server::Options {
             close_quiet_after_days: Some(AFTER),
+            ..Default::default()
         },
         seed,
     );

@@ -16,7 +16,8 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::api::{
     Attachment, Channel, ChannelCounts, ChannelDetail, ChannelState, Closed, Deleted, JoinRequest,
-    Joined, Left, Message, MessageKind, Participant, SessionUnread, MAX_BODY, MAX_MESSAGE_LIMIT,
+    Joined, Left, Message, MessageKind, Overdue, Participant, SessionUnread, MAX_BODY,
+    MAX_MESSAGE_LIMIT,
 };
 use crate::mention::{self, Candidate, Unresolved};
 use crate::slug;
@@ -1425,9 +1426,43 @@ impl Store {
                 unread: usize::try_from(count).unwrap_or_default(),
                 newest,
                 from,
+                overdue: Vec::new(),
             });
         }
         Ok(channels)
+    }
+
+    /// Who has something overdue in a channel: what they are addressed by,
+    /// have not read, and were sent `after` minutes ago or more (ADR-0014).
+    /// A closed channel has nothing overdue, since nothing said about it could
+    /// be acted on there.
+    pub fn overdue(&self, channel: &str, after: u32) -> Result<Vec<Overdue>, StoreError> {
+        let conn = self.conn();
+        channel_id(&conn, channel)?;
+        Ok(read_overdue(&conn, channel, None, after)?.0)
+    }
+
+    /// Fills in what the session's own messages have overdue in each of
+    /// `channels`, and answers with how many seconds it is until another of
+    /// them becomes so, if one is on its way.
+    ///
+    /// It takes the channels [`Store::session_unread`] found rather than
+    /// looking the session up again, because that look-up is the scan. A
+    /// channel closed or deleted since has nothing overdue.
+    pub fn session_overdue(
+        &self,
+        session: &str,
+        after: u32,
+        channels: &mut [SessionUnread],
+    ) -> Result<Option<u64>, StoreError> {
+        let conn = self.conn();
+        let mut next: Option<u64> = None;
+        for channel in channels {
+            let (overdue, soonest) = read_overdue(&conn, &channel.channel, Some(session), after)?;
+            channel.overdue = overdue;
+            next = next.into_iter().chain(soonest).min();
+        }
+        Ok(next)
     }
 
     /// Moves a participant's read cursor to `read_cursor` and returns the
@@ -1946,6 +1981,84 @@ fn read_messages(
             })
         })
         .collect()
+}
+
+/// What each recipient in an open channel has overdue, and in how many seconds
+/// the next message becomes so. With a `session`, only what that session
+/// wrote, under any name, counts.
+///
+/// It starts from the participants and reads, for each, only the recipient
+/// rows after its read cursor, off `recipients_participant`. So it costs what
+/// is addressed and unread, not what the transcript holds: in a channel where
+/// everybody has read, that is nothing. `CROSS JOIN` is SQLite's way of being
+/// told to keep that order.
+///
+/// Nobody is waiting on the sender to read its own message, so an `@all`
+/// counts for everyone but whoever wrote it.
+fn read_overdue(
+    conn: &Connection,
+    channel: &str,
+    session: Option<&str>,
+    after: u32,
+) -> Result<(Vec<Overdue>, Option<u64>), StoreError> {
+    // Cached, because `hook check` asks after every tool call, and where nothing
+    // is overdue the parsing is most of what this costs.
+    let mut statement = conn.prepare_cached(
+        "WITH due AS MATERIALIZED (SELECT CAST(strftime('%s', 'now') AS INTEGER) AS now,
+                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?2) AS cutoff)
+         SELECT p.identity, p.away, p.read_cursor,
+                COUNT(*) FILTER (WHERE m.created_at <= due.cutoff),
+                MIN(m.id) FILTER (WHERE m.created_at <= due.cutoff),
+                MAX(m.id) FILTER (WHERE m.created_at <= due.cutoff),
+                due.now - strftime('%s', MIN(m.created_at) FILTER (WHERE m.created_at <= due.cutoff)),
+                due.now - strftime('%s', MAX(m.created_at) FILTER (WHERE m.created_at <= due.cutoff)),
+                strftime('%s', MIN(m.created_at) FILTER (WHERE m.created_at > due.cutoff))
+                    - strftime('%s', due.cutoff),
+                p.harness
+           FROM due
+          CROSS JOIN channels c
+          CROSS JOIN participants p ON p.channel_id = c.id
+          CROSS JOIN recipients r ON r.participant_id = p.id AND r.channel_id = c.id
+                                 AND r.message_id > p.read_cursor
+          CROSS JOIN messages m ON m.channel_id = c.id AND m.id = r.message_id
+          WHERE c.name = ?1 AND c.state = 'open' AND m.from_participant <> p.id
+            AND (?3 IS NULL
+                 OR (p.session_id IS NOT ?3
+                     AND EXISTS (SELECT 1 FROM participants me
+                                  WHERE me.id = m.from_participant AND me.session_id = ?3)))
+          GROUP BY p.id ORDER BY p.id",
+    )?;
+    let mut rows = statement.query(rusqlite::params![
+        channel,
+        format!("-{after} minutes"),
+        session
+    ])?;
+    let mut overdue = Vec::new();
+    let mut next: Option<u64> = None;
+    // A clock that was set back can make any of these negative.
+    let unsigned = |value: i64| u64::try_from(value).unwrap_or_default();
+    while let Some(row) = rows.next()? {
+        next = next
+            .into_iter()
+            .chain(row.get::<_, Option<i64>>(8)?.map(unsigned))
+            .min();
+        let count: i64 = row.get(3)?;
+        if count == 0 {
+            continue;
+        }
+        overdue.push(Overdue {
+            recipient: row.get(0)?,
+            harness: row.get(9)?,
+            away: row.get(1)?,
+            read_cursor: row.get(2)?,
+            count: usize::try_from(count).unwrap_or_default(),
+            oldest: row.get(4)?,
+            newest: row.get(5)?,
+            oldest_age: unsigned(row.get(6)?),
+            newest_age: unsigned(row.get(7)?),
+        });
+    }
+    Ok((overdue, next))
 }
 
 /// The message a key has already written in this channel, if it wrote one.

@@ -264,12 +264,65 @@ pub struct Health {
     /// predates the field reads as one that does not.
     #[serde(default)]
     pub close_quiet_after_days: Option<u32>,
+    /// How many minutes an addressed message sits unread on this server
+    /// before it is overdue (ADR-0014). `None` from a server that predates it.
+    #[serde(default)]
+    pub overdue_after_minutes: Option<u32>,
 }
 
 /// The body of `GET /channels/{name}/participants`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ParticipantList {
     pub participants: Vec<Participant>,
+    /// The participants with something overdue, and what. Left out when there
+    /// are none, and empty for a closed channel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overdue: Vec<Overdue>,
+}
+
+/// What one recipient has overdue: the messages addressed to it that it has
+/// not read and that were written longer ago than the server's threshold
+/// (ADR-0014).
+///
+/// It is worked out from the read cursor each time it is asked for and stored
+/// nowhere. It is per recipient rather than per message so that it is never
+/// longer than the participant list, however much a participant that is gone
+/// was sent. A message is one of these when it is addressed to `recipient` by
+/// somebody else and its id is after `read_cursor` and not after `newest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Overdue {
+    /// The identity that has not read them.
+    pub recipient: String,
+    /// The program that recipient runs inside, which is [`VIEWER_HARNESS`] for
+    /// a person. Empty from a server that does not say.
+    #[serde(default)]
+    pub harness: String,
+    /// Whether it has left, and so is not coming back to read them unless it
+    /// joins again.
+    pub away: bool,
+    pub read_cursor: i64,
+    pub count: usize,
+    /// The first of them, and how many seconds ago it was written.
+    pub oldest: i64,
+    pub oldest_age: u64,
+    /// The last of them, and how many seconds ago it was written.
+    pub newest: i64,
+    pub newest_age: u64,
+}
+
+/// The harness the viewer joins a person under, as the page spells it: what
+/// tells a person from an agent among the participants.
+pub const VIEWER_HARNESS: &str = "web";
+
+/// How long something has gone unread, as every surface that says so spells
+/// it: `34m`, `5h`, `3d`.
+pub fn how_long(seconds: u64) -> String {
+    let minutes = seconds / 60;
+    match minutes {
+        0..60 => format!("{minutes}m"),
+        60..2880 => format!("{}h", minutes / 60),
+        _ => format!("{}d", minutes / 1440),
+    }
 }
 
 /// What a message is: one written by a participant, or one the server wrote
@@ -514,6 +567,13 @@ pub struct SessionQuery {
     /// still unread does not end every hold the moment it starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub known: Option<String>,
+    /// The newest overdue message the caller already knows of in each channel,
+    /// in the same shape. With this given, even empty, a held request also
+    /// ends when a message of the session's own becomes overdue. Without it
+    /// one never does: a caller that does not know the question could only
+    /// ask again at once, for ever.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_overdue: Option<String>,
 }
 
 /// One channel a session is present in, and what it has not read there.
@@ -532,6 +592,10 @@ pub struct SessionUnread {
     pub newest: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
+    /// The other direction: who has not read what the session itself sent
+    /// them here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overdue: Vec<Overdue>,
 }
 
 /// The body of `GET /sessions/{session}/unread`. Every open channel the

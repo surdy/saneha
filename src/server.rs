@@ -83,8 +83,9 @@ fn env_path(key: &str) -> Option<PathBuf> {
 const DRAIN_LIMIT: Duration = Duration::from_secs(20);
 
 /// What `saneha serve` was told beyond where to listen and what to open:
-/// the housekeeping it does on its own, none of it on by default.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// the housekeeping it does on its own, none of it on by default, and the
+/// threshold it reads overdue by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Options {
     /// Close a channel once it has been quiet — a transcript, and nobody
     /// present — for this many days. `None`, the default, closes nothing:
@@ -96,6 +97,25 @@ pub struct Options {
     /// [ADR-0009]: ../docs/adr/0009-quiet-is-a-view-of-the-participants.md
     /// [ADR-0011]: ../docs/adr/0011-the-server-may-be-asked-to-close-quiet-channels.md
     pub close_quiet_after_days: Option<u32>,
+    /// How many minutes a message may sit unread by somebody it is addressed
+    /// to before it is overdue ([ADR-0014]).
+    ///
+    /// [ADR-0014]: ../docs/adr/0014-overdue-is-a-view-of-the-read-cursors.md
+    pub overdue_after_minutes: u32,
+}
+
+/// How many minutes before an addressed message is overdue, unless told
+/// otherwise. Longer than a turn or a test run usually keeps an agent from
+/// reading, and much shorter than the four hours that made it needed.
+pub const DEFAULT_OVERDUE_AFTER: u32 = 30;
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            close_quiet_after_days: None,
+            overdue_after_minutes: DEFAULT_OVERDUE_AFTER,
+        }
+    }
 }
 
 /// Everything a request handler is given: the database, the waiters to wake
@@ -606,6 +626,8 @@ async fn health(State(serving): State<Arc<Serving>>) -> Json<serde_json::Value> 
         // many days: null when it does not. Read here so a person can tell a
         // close nobody made from a server that was asked to make it.
         "close_quiet_after_days": serving.options.close_quiet_after_days,
+        // How long an addressed message sits unread here before it is overdue.
+        "overdue_after_minutes": serving.options.overdue_after_minutes,
         "version": env!("CARGO_PKG_VERSION"),
         // Which skill this build carries, so a client can tell that the
         // instructions its agents follow are not the ones this server was
@@ -760,7 +782,13 @@ async fn list_participants(
     Path(channel): Path<String>,
 ) -> Result<Json<ParticipantList>, Failure> {
     let participants = serving.store.list_participants(&channel)?;
-    Ok(Json(ParticipantList { participants }))
+    let overdue = serving
+        .store
+        .overdue(&channel, serving.options.overdue_after_minutes)?;
+    Ok(Json(ParticipantList {
+        participants,
+        overdue,
+    }))
 }
 
 async fn participant(
@@ -1144,8 +1172,9 @@ fn look(
 /// present in, and with `hold` an answer the server will wait to give.
 ///
 /// A held request ends when some channel's newest unread message is not the
-/// one `known` names, when the session is present nowhere, or when the hold
-/// elapses. It answers `200` with the whole list each time, because the caller
+/// one `known` names, when a message of the session's own that is newer than
+/// `known_overdue` names becomes overdue, when the session is present nowhere,
+/// or when the hold elapses. It answers `200` with the whole list each time, because the caller
 /// needs to know what has been read since as much as what has arrived; `503`
 /// is still the server stopping.
 ///
@@ -1154,17 +1183,30 @@ fn look(
 /// through. A look that finds the channels are not the ones being listened to
 /// goes round again before it sleeps. A join in a channel nobody here was
 /// listening to does not wake this, so it is found when the caller asks again.
+///
+/// Nothing is written when a message becomes overdue, so nothing notifies of
+/// it either. The look says how long it is until the next one does, and the
+/// sleep ends then if nothing ends it sooner.
 async fn session_unread(
     State(serving): State<Arc<Serving>>,
     Path(session): Path<String>,
     ApiQuery(query): ApiQuery<SessionQuery>,
 ) -> Result<Response, Failure> {
     let known = known_of(query.known.as_deref().unwrap_or_default())?;
+    let known_overdue = query.known_overdue.as_deref().map(known_of).transpose()?;
     let answer = |channels| Json(SessionUnreadList { channels }).into_response();
     let ends = |channels: &[SessionUnread]| {
         channels.is_empty()
             || channels.iter().any(|channel| {
                 channel.newest.is_some() && channel.newest != known.get(&channel.channel).copied()
+            })
+            || known_overdue.as_ref().is_some_and(|known| {
+                channels.iter().any(|channel| {
+                    // Ids and ages run the same way, so the newest one known
+                    // stands for every one before it.
+                    let known = known.get(&channel.channel).copied().unwrap_or_default();
+                    channel.overdue.iter().any(|one| one.newest > known)
+                })
             })
     };
 
@@ -1172,7 +1214,7 @@ async fn session_unread(
     if *stopping.borrow_and_update() {
         return Err(Failure::stopping());
     }
-    let mut channels = serving.store.session_unread(&session)?;
+    let (mut channels, _) = look_for_session(&serving, &session)?;
     let Some(hold) = hold_of(query.hold) else {
         return Ok(answer(channels));
     };
@@ -1200,7 +1242,8 @@ async fn session_unread(
         if *stopping.borrow_and_update() {
             return Err(Failure::stopping());
         }
-        channels = serving.store.session_unread(&session)?;
+        let next_overdue;
+        (channels, next_overdue) = look_for_session(&serving, &session)?;
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         if ends(&channels) || left.is_zero() {
             return Ok(answer(channels));
@@ -1225,7 +1268,7 @@ async fn session_unread(
         });
         tokio::select! {
             () = any => {}
-            () = tokio::time::sleep(left) => {}
+            () = tokio::time::sleep(next_overdue.map_or(left, |next| next.min(left))) => {}
             _ = stopping.changed() => return Err(Failure::stopping()),
         }
         // What woke this may have been a delete, which forgets the channel's
@@ -1233,6 +1276,24 @@ async fn session_unread(
         // name nothing will ever forget a second time.
         channels = serving.store.session_unread(&session)?;
     }
+}
+
+/// One look for a session: its channels, and how long until another of its own
+/// messages is overdue. Never no time at all, so that a clock that disagrees
+/// with the sleep costs a second look and not a spin.
+fn look_for_session(
+    serving: &Serving,
+    session: &str,
+) -> Result<(Vec<SessionUnread>, Option<Duration>), Failure> {
+    let mut channels = serving.store.session_unread(session)?;
+    let after = serving.options.overdue_after_minutes;
+    let next = serving
+        .store
+        .session_overdue(session, after, &mut channels)?;
+    Ok((
+        channels,
+        next.map(|seconds| Duration::from_secs(seconds.max(1))),
+    ))
 }
 
 /// `brisk-otter:156,calm-heron:3` as a map. One that cannot be read is refused
@@ -1533,6 +1594,7 @@ mod tests {
             ApiQuery(SessionQuery {
                 hold: Some(30),
                 known: None,
+                known_overdue: None,
             }),
         ));
         let settle = || tokio::time::sleep(Duration::from_millis(100));

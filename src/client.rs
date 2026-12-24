@@ -312,6 +312,12 @@ impl Remote {
 
     /// Everyone who has joined a channel.
     pub fn list_participants(&self, channel: &str) -> Result<Vec<Participant>> {
+        Ok(self.participant_list(channel)?.participants)
+    }
+
+    /// Everyone who has joined a channel, and what they have overdue. A server
+    /// older than that answers with nothing overdue.
+    pub fn participant_list(&self, channel: &str) -> Result<ParticipantList> {
         let response = self.check(
             retrying(|| {
                 self.agent
@@ -320,8 +326,7 @@ impl Remote {
             })
             .map_err(|err| self.unreachable(&err))?,
         )?;
-        let list: ParticipantList = read_json(response, "participant list")?;
-        Ok(list.participants)
+        read_json(response, "participant list")
     }
 
     /// One participant by identity, or `None` if nobody holds that identity
@@ -485,8 +490,10 @@ impl Remote {
 
     /// What a harness session has not read, across the channels it is present
     /// in. With `hold`, the server keeps the request until a channel's newest
-    /// unread message is not the one `known` names for it, or the hold elapses;
-    /// either way the answer is how things stand at that moment.
+    /// unread message is not the one `known` names for it, or one of the
+    /// session's own messages newer than `known_overdue` names becomes overdue,
+    /// or the hold elapses; either way the answer is how things stand at that
+    /// moment.
     ///
     /// `within` is the whole of the time an attempt may take. This is asked
     /// from a hook, where what is right for a verb is far too long.
@@ -494,14 +501,18 @@ impl Remote {
         &self,
         session: &str,
         known: &[(&str, i64)],
+        known_overdue: &[(&str, i64)],
         hold: Option<u64>,
         within: Duration,
     ) -> Result<SessionAnswer> {
-        let known = known
-            .iter()
-            .map(|(channel, id)| format!("{channel}:{id}"))
-            .collect::<Vec<_>>()
-            .join(",");
+        let listed = |known: &[(&str, i64)]| {
+            known
+                .iter()
+                .map(|(channel, id)| format!("{channel}:{id}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let (known, known_overdue) = (listed(known), listed(known_overdue));
         let answer = retrying(|| {
             let mut request = self
                 .agent
@@ -509,7 +520,8 @@ impl Remote {
             if let Some(hold) = hold {
                 request = request
                     .query("hold", hold.to_string())
-                    .query("known", &known);
+                    .query("known", &known)
+                    .query("known_overdue", &known_overdue);
             }
             request.config().timeout_global(Some(within)).build().call()
         });

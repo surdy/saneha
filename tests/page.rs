@@ -196,6 +196,13 @@ fn every_glyph_the_page_asks_for_is_in_the_sprite() {
     }
 }
 
+/// The hooks tell a person from an agent by the harness the page joins under.
+#[test]
+fn the_page_joins_under_the_harness_the_hooks_know_a_person_by() {
+    let named = format!("const HARNESS = \"{}\";", saneha::api::VIEWER_HARNESS);
+    assert!(VIEWER.contains(&named), "the page does not say {named}");
+}
+
 // ---- the palette ----------------------------------------------------------
 
 /// A `var(--x)` naming a token nobody defined is not an error: the property
@@ -301,6 +308,9 @@ const ON: &[(&str, &str)] = &[
     ("--ink", "--soft"),
     ("--on", "--accent"),
     ("--danger", "--panel"),
+    // the line under an overdue message
+    ("--danger", "--bg"),
+    ("--muted", "--bg"),
     // the rail, which has its own surface and so its own arithmetic
     ("--rail-fg", "--rail"),
     ("--rail-fg", "--rail2"),

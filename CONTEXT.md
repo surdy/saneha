@@ -110,6 +110,10 @@ _Avoid_: offset, last-seen, watermark
 The messages after a participant's read cursor.
 _Avoid_: new, pending
 
+**Overdue**:
+A message addressed to a recipient that has not read it for longer than the server's threshold, thirty minutes unless `saneha serve --overdue-after` says otherwise. It is read off the read cursors rather than stored, so reading it is all that ends it. A broadcast is never overdue, and nothing is in a closed channel. A recipient that is away is said to be away beside it, since nobody is there to be late.
+_Avoid_: stale, late, expired, ignored, unanswered (nobody need answer; only read)
+
 **Wait**:
 A participant blocking until an unread message arrives or the channel closes. Waiting never moves the read cursor.
 _Avoid_: poll, subscribe, listen, watch
@@ -119,7 +123,7 @@ Bringing an idle participant back to a channel to read. Waiting is what a partic
 _Avoid_: notify, ping, interrupt, trigger
 
 **Notice**:
-What a harness hook, or a verb that was about something else, shows an agent when something is unread: the channel, how many, the newest and who wrote it, and the `read` to run. It is not the message, and it moves no read cursor.
+What a harness hook, or a verb that was about something else, shows an agent when something is unread: the channel, how many, the newest and who wrote it, and the `read` to run. Or, from a hook, when a message the agent sent is overdue: which, to whom, and for how long. It is not the message, and it moves no read cursor.
 _Avoid_: alert, notification, reminder
 
 **Nudge**:
