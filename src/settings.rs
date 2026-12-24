@@ -1,5 +1,7 @@
-//! Claude Code's settings file, and the hook entries `saneha init --hooks` puts
-//! in it and `saneha init --no-hooks` takes out (ADR-0013).
+//! The file a harness keeps its hooks in, and the entries `saneha init --hooks`
+//! puts in it and `saneha init --no-hooks` takes out: Claude Code's
+//! `settings.json` (ADR-0013), and Codex's `hooks.json` (ADR-0015), which holds
+//! the same shape.
 //!
 //! The file is the person's. It holds their permissions and other tools'
 //! hooks, so everything this does not understand is a reason to stop and say
@@ -10,9 +12,10 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Map, Value};
 
+use crate::hook::Harness;
 use crate::skill::Action;
 
-/// How long Claude Code lets a held wait run, in seconds. It enforces
+/// How long a harness lets a held wait run, in seconds. Claude Code enforces
 /// `timeout` on an `asyncRewake` hook and discards the output of one it
 /// cancels, and the next is started only when another turn ends, so this is
 /// also how long an idle session stays reachable: a day.
@@ -22,13 +25,24 @@ pub const WAIT_TIMEOUT: u64 = 24 * 60 * 60;
 /// this is for whatever that did not think of.
 const CHECK_TIMEOUT: u64 = 10;
 
-/// The hooks: the event, and the `saneha hook` verb it runs. A tool call that
-/// failed is its own event, and a red test loop is made of them.
-const HOOKS: &[(&str, &str)] = &[
-    ("PostToolUse", "check"),
-    ("PostToolUseFailure", "check"),
-    ("Stop", "wait"),
-];
+/// The hooks: the event, and the `saneha hook` verb it runs.
+fn hooks_of(harness: Harness) -> &'static [(&'static str, &'static str)] {
+    match harness {
+        // A tool call that failed is its own event, and a red test loop is made
+        // of them.
+        Harness::Claude => &[
+            ("PostToolUse", "check"),
+            ("PostToolUseFailure", "check"),
+            ("Stop", "wait"),
+        ],
+        // Here it is not. The first is how `wait` knows that a turn began.
+        Harness::Codex => &[
+            ("UserPromptSubmit", "check"),
+            ("PostToolUse", "check"),
+            ("Stop", "wait"),
+        ],
+    }
+}
 
 /// What happened to the settings file.
 #[derive(Debug, serde::Serialize)]
@@ -40,14 +54,19 @@ pub struct Installed {
     pub command: Option<String>,
 }
 
-/// Where Claude Code keeps its user settings: under `CLAUDE_CONFIG_DIR` when
-/// that is set, as Claude Code itself reads it, else `~/.claude`.
-pub fn path(home: &Path) -> PathBuf {
-    std::env::var_os("CLAUDE_CONFIG_DIR")
+/// Where the harness keeps its user's hooks: under `CLAUDE_CONFIG_DIR` or
+/// `CODEX_HOME` when that is set, as the harness itself reads it, else in its
+/// directory in the home.
+pub fn path(harness: Harness, home: &Path) -> PathBuf {
+    let (variable, directory, file) = match harness {
+        Harness::Claude => ("CLAUDE_CONFIG_DIR", ".claude", "settings.json"),
+        Harness::Codex => ("CODEX_HOME", ".codex", "hooks.json"),
+    };
+    std::env::var_os(variable)
         .filter(|value| !value.is_empty())
         .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".claude"))
-        .join("settings.json")
+        .unwrap_or_else(|| home.join(directory))
+        .join(file)
 }
 
 /// Whether a binary sits in a Cargo build directory, where the next build of
@@ -58,19 +77,23 @@ pub fn is_a_build(binary: &Path) -> bool {
 
 /// Puts the hooks into the settings file at `path`, running `command`.
 ///
-/// Refuses, writing nothing, when Claude Code has no directory here or the
+/// Refuses, writing nothing, when the harness has no directory here or the
 /// file is not one this can add to without guessing.
-pub fn install(path: &Path, command: &str, dry_run: bool) -> Result<Installed> {
+pub fn install(harness: Harness, path: &Path, command: &str, dry_run: bool) -> Result<Installed> {
     let shown = path.display();
     if !path.parent().is_some_and(Path::is_dir) {
+        let name = match harness {
+            Harness::Claude => "Claude Code",
+            Harness::Codex => "Codex",
+        };
         return Err(anyhow!(
-            "there is no Claude Code directory to hold {shown}, so no hooks were installed"
+            "there is no {name} directory to hold {shown}, so no hooks were installed"
         ));
     }
     let before = read(path)?;
     let mut settings = before.clone().unwrap_or_else(|| json!({}));
-    let changed =
-        merge(&mut settings, command).with_context(|| format!("{shown} was left alone"))?;
+    let changed = merge(harness, &mut settings, command)
+        .with_context(|| format!("{shown} was left alone"))?;
 
     let action = match (changed, &before) {
         (false, _) => Action::UpToDate,
@@ -92,10 +115,11 @@ pub fn install(path: &Path, command: &str, dry_run: bool) -> Result<Installed> {
 /// A file with none of them, or no file, is already as asked. One this cannot
 /// read is refused under the same rules as [`install`], because "removed" said
 /// of a file that still runs the hooks would be worse than a refusal.
-pub fn remove(path: &Path, dry_run: bool) -> Result<Installed> {
+pub fn remove(harness: Harness, path: &Path, dry_run: bool) -> Result<Installed> {
     let shown = path.display();
     let mut settings = read(path)?.unwrap_or_else(|| json!({}));
-    let changed = strip(&mut settings).with_context(|| format!("{shown} was left alone"))?;
+    let changed =
+        strip(harness, &mut settings).with_context(|| format!("{shown} was left alone"))?;
     if changed && !dry_run {
         save(path, &settings)?;
     }
@@ -142,7 +166,7 @@ fn save(path: &Path, settings: &Value) -> Result<()> {
 /// handlers, and then so does the event list, if that group was all of it. Two
 /// lists stay: one with nothing taken out of it, and one whose group carries
 /// the [`FOUND_EMPTY`] mark, which was an empty list before saneha.
-fn strip(settings: &mut Value) -> Result<bool> {
+fn strip(harness: Harness, settings: &mut Value) -> Result<bool> {
     let settings = settings
         .as_object_mut()
         .ok_or_else(|| anyhow!("it does not hold a JSON object"))?;
@@ -156,7 +180,7 @@ fn strip(settings: &mut Value) -> Result<bool> {
     let ours = |handler: &Value| {
         ["check", "wait"]
             .iter()
-            .any(|verb| recognised(handler, verb).is_some())
+            .any(|verb| recognised(harness, handler, verb).is_some())
     };
     let mut changed = false;
     let mut emptied = Vec::new();
@@ -198,12 +222,13 @@ fn strip(settings: &mut Value) -> Result<bool> {
 /// The matcher put on a group that goes into an event list that was there and
 /// empty, so that [`strip`] can put the empty list back. The file is all that
 /// an install and a removal share, so the mark has to be in it, and this one
-/// means nothing to Claude Code: an empty matcher is documented to match what
-/// an absent one does, and to be ignored by the events that take none.
+/// means nothing to either harness: Claude Code documents an empty matcher to
+/// match what an absent one does, and to be ignored by the events that take
+/// none, and Codex's source does the same.
 const FOUND_EMPTY: &str = "";
 
 /// Adds what is missing, and answers whether anything was.
-fn merge(settings: &mut Value, command: &str) -> Result<bool> {
+fn merge(harness: Harness, settings: &mut Value, command: &str) -> Result<bool> {
     let before = settings.clone();
     let hooks = settings
         .as_object_mut()
@@ -213,7 +238,7 @@ fn merge(settings: &mut Value, command: &str) -> Result<bool> {
         .as_object_mut()
         .ok_or_else(|| anyhow!("its \"hooks\" is not an object"))?;
 
-    for (event, verb) in HOOKS {
+    for (event, verb) in hooks_of(harness) {
         let found_empty = hooks.get(*event) == Some(&json!([]));
         let groups = hooks
             .entry(*event)
@@ -224,7 +249,7 @@ fn merge(settings: &mut Value, command: &str) -> Result<bool> {
             .iter_mut()
             .filter_map(|group| group.get_mut("hooks")?.as_array_mut())
             .flatten()
-            .find_map(|handler| Some((recognised(handler, verb)?, handler)));
+            .find_map(|handler| Some((recognised(harness, handler, verb)?, handler)));
         match ours {
             // Written by hand as one shell string, and doing the job already.
             Some((Form::ByHand, _)) => {}
@@ -232,16 +257,16 @@ fn merge(settings: &mut Value, command: &str) -> Result<bool> {
             // guard. A timeout that is there is kept, being the one number a
             // person might have tuned.
             Some((Form::Written, handler)) => {
-                for (key, value) in handler_for(verb, command) {
+                for (key, value) in handler_for(harness, verb, command) {
                     if key != "timeout" || handler.get("timeout").is_none() {
                         handler[&key] = value;
                     }
                 }
             }
-            None if found_empty => {
-                groups.push(json!({"matcher": FOUND_EMPTY, "hooks": [handler_for(verb, command)]}))
-            }
-            None => groups.push(json!({"hooks": [handler_for(verb, command)]})),
+            None if found_empty => groups.push(
+                json!({"matcher": FOUND_EMPTY, "hooks": [handler_for(harness, verb, command)]}),
+            ),
+            None => groups.push(json!({"hooks": [handler_for(harness, verb, command)]})),
         }
     }
     Ok(*settings != before)
@@ -254,14 +279,27 @@ fn merge(settings: &mut Value, command: &str) -> Result<bool> {
 /// asked first whether it has the verb, and one that has not, or is not there,
 /// is exit 0 and silence. The shell ends in `exec`, so the harness itself is
 /// the parent, which is how a held wait knows when to end; and the path is an
-/// argument rather than part of the script, so it needs no quoting.
-fn handler_for(verb: &str, binary: &str) -> Map<String, Value> {
+/// argument rather than part of the script, so it needs no quoting. Codex takes
+/// one string and gives it to the person's own shell, whichever that is, so
+/// there it is quoted after all, in the one way all of them read.
+fn handler_for(harness: Harness, verb: &str, binary: &str) -> Map<String, Value> {
     let mut handler = Map::new();
     handler.insert("type".to_string(), json!("command"));
-    handler.insert("command".to_string(), json!("/bin/sh"));
-    handler.insert("args".to_string(), json!(["-c", guarded(verb), binary]));
+    let held = match harness {
+        Harness::Claude => {
+            handler.insert("command".to_string(), json!("/bin/sh"));
+            handler.insert("args".to_string(), json!(["-c", guarded(verb), binary]));
+            "asyncRewake"
+        }
+        Harness::Codex => {
+            let binary = binary.replace('\'', r"'\''");
+            let command = format!("{}'{binary}'", before_the_binary(verb));
+            handler.insert("command".to_string(), json!(command));
+            "async"
+        }
+    };
     if verb == "wait" {
-        handler.insert("asyncRewake".to_string(), json!(true));
+        handler.insert(held.to_string(), json!(true));
         handler.insert("timeout".to_string(), json!(WAIT_TIMEOUT));
     } else {
         handler.insert("timeout".to_string(), json!(CHECK_TIMEOUT));
@@ -278,6 +316,16 @@ fn guarded(verb: &str) -> String {
     )
 }
 
+/// A Codex entry up to the binary, which is the last word of it. The outer
+/// shell ends in `exec` for the reason the script does. Like [`guarded`], a
+/// released wording is one to keep recognising.
+fn before_the_binary(verb: &str) -> String {
+    format!(
+        "exec /bin/sh -c '\"$0\" hook {verb} --help </dev/null >/dev/null 2>&1 || exit 0; \
+         exec \"$0\" hook {verb} --harness codex' "
+    )
+}
+
 enum Form {
     /// One `init --hooks` wrote, now or before the guard.
     Written,
@@ -288,15 +336,25 @@ enum Form {
 /// Whether a handler runs `saneha hook <verb>` and nothing else, and who wrote
 /// it. Anything that does more than that, or that runs something merely named
 /// like it, is somebody's own: it is not this module's to edit or to remove.
-fn recognised(handler: &Value, verb: &str) -> Option<Form> {
+fn recognised(harness: Harness, handler: &Value, verb: &str) -> Option<Form> {
     let command = handler.get("command")?.as_str()?;
+    if harness == Harness::Codex {
+        if let Some(binary) = command.strip_prefix(&before_the_binary(verb)) {
+            return (plain_words(binary)?.len() == 1).then_some(Form::Written);
+        }
+    }
     let Some(args) = handler.get("args") else {
         let words = plain_words(command)?;
         let run = words.iter().position(|word| !word.assigns)?;
-        let [binary, hook, given] = &words[run..] else {
-            return None;
+        let (binary, given) = words[run..].split_first()?;
+        let given: Vec<&str> = given.iter().map(|word| word.text.as_str()).collect();
+        // Without the flag it is Claude Code's hook, and under Codex wakes
+        // nobody, so it is not doing this one's job.
+        let asked = match harness {
+            Harness::Claude => given == ["hook", verb],
+            Harness::Codex => given == ["hook", verb, "--harness", "codex"],
         };
-        let ours = is_saneha(&binary.text) && hook.text == "hook" && given.text == verb;
+        let ours = is_saneha(&binary.text) && asked;
         return ours.then_some(Form::ByHand);
     };
     let args: Vec<&str> = args
@@ -423,7 +481,7 @@ mod tests {
     #[test]
     fn a_fresh_install_writes_them_and_a_second_changes_nothing() {
         let (_directory, path) = directory();
-        let first = install(&path, BINARY, false).expect("install");
+        let first = install(Harness::Claude, &path, BINARY, false).expect("install");
         assert_eq!(first.action, Action::Installed);
         let script = |verb: &str| {
             format!(
@@ -449,7 +507,7 @@ mod tests {
         );
 
         let bytes = std::fs::read(&path).expect("the settings");
-        let second = install(&path, BINARY, false).expect("install again");
+        let second = install(Harness::Claude, &path, BINARY, false).expect("install again");
         assert_eq!(second.action, Action::UpToDate);
         assert_eq!(std::fs::read(&path).expect("the settings"), bytes);
     }
@@ -467,7 +525,7 @@ mod tests {
   "alpha": 2
 }"#;
         std::fs::write(&path, theirs).expect("seed");
-        install(&path, BINARY, false).expect("install");
+        install(Harness::Claude, &path, BINARY, false).expect("install");
 
         let after = read(&path);
         let before: Value = serde_json::from_str(theirs).expect("JSON");
@@ -483,12 +541,12 @@ mod tests {
     #[test]
     fn a_binary_that_moved_is_followed_and_a_tuned_timeout_is_kept() {
         let (_directory, path) = directory();
-        install(&path, "/old/saneha", false).expect("install");
+        install(Harness::Claude, &path, "/old/saneha", false).expect("install");
         let mut settings = read(&path);
         settings["hooks"]["Stop"][0]["hooks"][0]["timeout"] = json!(7200);
         std::fs::write(&path, settings.to_string()).expect("tune");
 
-        let again = install(&path, BINARY, false).expect("install again");
+        let again = install(Harness::Claude, &path, BINARY, false).expect("install again");
         assert_eq!(again.action, Action::Updated);
         let after = read(&path);
         let stop = &after["hooks"]["Stop"];
@@ -516,11 +574,13 @@ mod tests {
         let (_directory, path) = directory();
         std::fs::write(&path, unguarded().to_string()).expect("seed");
         assert_eq!(
-            install(&path, BINARY, false).expect("install").action,
+            install(Harness::Claude, &path, BINARY, false)
+                .expect("install")
+                .action,
             Action::Updated
         );
         let (_fresh_directory, fresh) = directory();
-        install(&fresh, BINARY, false).expect("install");
+        install(Harness::Claude, &fresh, BINARY, false).expect("install");
         assert_eq!(read(&path), read(&fresh));
     }
 
@@ -538,11 +598,11 @@ mod tests {
             "alpha": 2
         });
         std::fs::write(&path, theirs.to_string()).expect("seed");
-        install(&path, BINARY, false).expect("install");
-        let dry = remove(&path, true).expect("dry run");
+        install(Harness::Claude, &path, BINARY, false).expect("install");
+        let dry = remove(Harness::Claude, &path, true).expect("dry run");
         assert_eq!(dry.action, Action::Removed);
         assert!(read(&path)["hooks"]["PostToolUseFailure"].is_array());
-        let gone = remove(&path, false).expect("remove");
+        let gone = remove(Harness::Claude, &path, false).expect("remove");
         assert_eq!(gone.action, Action::Removed);
         assert_eq!(
             serde_json::to_string(&read(&path)).expect("JSON"),
@@ -550,21 +610,21 @@ mod tests {
         );
         let bytes = std::fs::read(&path).expect("the settings");
         assert_eq!(
-            remove(&path, false).expect("again").action,
+            remove(Harness::Claude, &path, false).expect("again").action,
             Action::UpToDate
         );
         assert_eq!(std::fs::read(&path).expect("the settings"), bytes);
 
         // The first version's entries, and one written by hand.
         std::fs::write(&path, unguarded().to_string()).expect("seed");
-        remove(&path, false).expect("remove");
+        remove(Harness::Claude, &path, false).expect("remove");
         assert_eq!(read(&path), json!({}));
         let by_hand = json!({"hooks": {"PostToolBatch": [{"hooks": [
             {"type": "command", "command": "SANEHA_URL=http://x saneha hook check"},
             {"type": "command", "command": "tidy up; saneha hook check"}
         ]}]}});
         std::fs::write(&path, by_hand.to_string()).expect("seed");
-        remove(&path, false).expect("remove");
+        remove(Harness::Claude, &path, false).expect("remove");
         let kept = &read(&path)["hooks"]["PostToolBatch"][0]["hooks"];
         assert_eq!(kept.as_array().map(Vec::len), Some(1));
         assert_eq!(kept[0]["command"], "tidy up; saneha hook check");
@@ -589,18 +649,20 @@ mod tests {
             let before = json!({"hooks": {"PostToolUse": [{"hooks": [theirs]}]}});
             std::fs::write(&path, before.to_string()).expect("seed");
             assert_eq!(
-                remove(&path, false).expect("remove").action,
+                remove(Harness::Claude, &path, false)
+                    .expect("remove")
+                    .action,
                 Action::UpToDate,
                 "{theirs}"
             );
             assert_eq!(read(&path), before);
 
             // An install puts its own beside it, and takes only that out.
-            install(&path, BINARY, false).expect("install");
+            install(Harness::Claude, &path, BINARY, false).expect("install");
             let groups = read(&path)["hooks"]["PostToolUse"].clone();
             assert_eq!(groups[0], before["hooks"]["PostToolUse"][0], "{theirs}");
             assert_eq!(groups.as_array().map(Vec::len), Some(2), "{theirs}");
-            remove(&path, false).expect("remove");
+            remove(Harness::Claude, &path, false).expect("remove");
             assert_eq!(read(&path), before);
         }
     }
@@ -608,22 +670,24 @@ mod tests {
     #[test]
     fn a_binary_by_another_name_is_installed_once_and_removed() {
         let (_directory, path) = directory();
-        install(&path, "/opt/bin/saneha-dev", false).expect("install");
+        install(Harness::Claude, &path, "/opt/bin/saneha-dev", false).expect("install");
         let bytes = std::fs::read(&path).expect("the settings");
         assert_eq!(
-            install(&path, "/opt/bin/saneha-dev", false)
+            install(Harness::Claude, &path, "/opt/bin/saneha-dev", false)
                 .expect("again")
                 .action,
             Action::UpToDate
         );
         assert_eq!(std::fs::read(&path).expect("the settings"), bytes);
-        remove(&path, false).expect("remove");
+        remove(Harness::Claude, &path, false).expect("remove");
         assert_eq!(read(&path), json!({}));
     }
 
     #[test]
     fn a_shell_string_is_ours_only_as_one_plain_command() {
-        let ours = |command: &str| recognised(&json!({"command": command}), "check").is_some();
+        let ours = |command: &str| {
+            recognised(Harness::Claude, &json!({"command": command}), "check").is_some()
+        };
         for command in [
             "saneha hook check",
             " A=1 _B='x; y' \"$HOME/my bin/saneha\"  hook 'check' ",
@@ -659,12 +723,14 @@ mod tests {
         // `PostToolUse` is not there, so its list is saneha's and goes.
         let theirs = json!({"hooks": {"PostToolUseFailure": [], "Stop": [], "PreToolUse": []}});
         std::fs::write(&path, theirs.to_string()).expect("seed");
-        install(&path, BINARY, false).expect("install");
+        install(Harness::Claude, &path, BINARY, false).expect("install");
         assert_eq!(
-            install(&path, BINARY, false).expect("again").action,
+            install(Harness::Claude, &path, BINARY, false)
+                .expect("again")
+                .action,
             Action::UpToDate
         );
-        remove(&path, false).expect("remove");
+        remove(Harness::Claude, &path, false).expect("remove");
         assert_eq!(read(&path), theirs);
 
         // A matcher that says something is the person's, and keeps its group.
@@ -672,7 +738,7 @@ mod tests {
             {"matcher": "Bash", "hooks": [{"command": "saneha hook check"}]}
         ]}});
         std::fs::write(&path, matched.to_string()).expect("seed");
-        remove(&path, false).expect("remove");
+        remove(Harness::Claude, &path, false).expect("remove");
         assert_eq!(
             read(&path),
             json!({"hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": []}]}})
@@ -683,7 +749,9 @@ mod tests {
     fn removing_from_a_file_that_is_not_there_makes_none() {
         let (_directory, path) = directory();
         assert_eq!(
-            remove(&path, false).expect("remove").action,
+            remove(Harness::Claude, &path, false)
+                .expect("remove")
+                .action,
             Action::UpToDate
         );
         assert!(!path.exists());
@@ -711,7 +779,7 @@ mod tests {
             ]}]
         }});
         std::fs::write(&path, theirs.to_string()).expect("seed");
-        let answer = install(&path, BINARY, false).expect("install");
+        let answer = install(Harness::Claude, &path, BINARY, false).expect("install");
         assert_eq!(answer.action, Action::UpToDate);
         assert_eq!(read(&path), theirs);
     }
@@ -727,7 +795,10 @@ mod tests {
         ] {
             let (_directory, path) = directory();
             std::fs::write(&path, theirs).expect("seed");
-            for refused in [install(&path, BINARY, false), remove(&path, false)] {
+            for refused in [
+                install(Harness::Claude, &path, BINARY, false),
+                remove(Harness::Claude, &path, false),
+            ] {
                 let said = format!("{:#}", refused.expect_err("a refusal"));
                 assert!(said.contains(because), "{theirs}: {said}");
             }
@@ -738,12 +809,12 @@ mod tests {
     #[test]
     fn a_dry_run_writes_nothing_and_a_missing_directory_is_not_made() {
         let (directory, path) = directory();
-        let answer = install(&path, BINARY, true).expect("dry run");
+        let answer = install(Harness::Claude, &path, BINARY, true).expect("dry run");
         assert_eq!(answer.action, Action::Installed);
         assert!(!path.exists());
 
         let nowhere = directory.path().join("absent").join("settings.json");
-        assert!(install(&nowhere, BINARY, false).is_err());
+        assert!(install(Harness::Claude, &nowhere, BINARY, false).is_err());
         assert!(!directory.path().join("absent").exists());
     }
 
@@ -758,10 +829,67 @@ mod tests {
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).expect("mode");
         std::os::unix::fs::symlink(&real, &path).expect("link");
 
-        install(&path, BINARY, false).expect("install");
+        install(Harness::Claude, &path, BINARY, false).expect("install");
         assert!(std::fs::symlink_metadata(&path).expect("link").is_symlink());
         assert!(read(&real)["hooks"]["Stop"].is_array());
         let mode = std::fs::metadata(&real).expect("real").permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[test]
+    fn codex_gets_its_own_events_in_one_shell_string_and_gives_them_back() {
+        let (_directory, path) = directory();
+        let theirs = json!({"description": "mine", "hooks": {
+            "Stop": [{"hooks": [{"type": "command", "command": "say done"}]}]
+        }});
+        std::fs::write(&path, theirs.to_string()).expect("seed");
+        let binary = "/it's/a b/saneha";
+        install(Harness::Codex, &path, binary, false).expect("install");
+        let after = read(&path);
+        let entry = |event: &str, at: usize| after["hooks"][event][at]["hooks"][0].clone();
+        let command = |verb: &str| {
+            format!(
+                "exec /bin/sh -c '\"$0\" hook {verb} --help </dev/null >/dev/null 2>&1 || exit 0; \
+                 exec \"$0\" hook {verb} --harness codex' '/it'\\''s/a b/saneha'"
+            )
+        };
+        let check = json!({"type": "command", "command": command("check"), "timeout": 10});
+        assert_eq!(entry("UserPromptSubmit", 0), check);
+        assert_eq!(entry("PostToolUse", 0), check);
+        // After the person's, whose place in the list Codex knows them by.
+        assert_eq!(entry("Stop", 0)["command"], "say done");
+        assert_eq!(
+            entry("Stop", 1),
+            json!({"type": "command", "command": command("wait"), "async": true, "timeout": 86400})
+        );
+        assert!(after["hooks"].get("PostToolUseFailure").is_none());
+
+        let again = install(Harness::Codex, &path, binary, false).expect("again");
+        assert_eq!(again.action, Action::UpToDate);
+        let moved = install(Harness::Codex, &path, BINARY, false).expect("moved");
+        assert_eq!(moved.action, Action::Updated);
+        let stop = &read(&path)["hooks"]["Stop"];
+        assert_eq!(stop.as_array().map(Vec::len), Some(2));
+        remove(Harness::Codex, &path, false).expect("remove");
+        assert_eq!(read(&path), theirs);
+    }
+
+    #[test]
+    fn a_codex_entry_by_hand_is_known_and_one_that_does_more_is_not() {
+        let ours = |command: &str| {
+            recognised(Harness::Codex, &json!({"command": command}), "wait").is_some()
+        };
+        assert!(ours("saneha hook wait --harness codex"));
+        assert!(ours(&format!(
+            "{}'/x/saneha-dev'",
+            before_the_binary("wait")
+        )));
+        assert!(!ours("saneha hook wait"));
+        assert!(!ours("saneha hook wait --harness codex; tidy"));
+        assert!(!ours(&format!(
+            "{}'/x/saneha'; tidy",
+            before_the_binary("wait")
+        )));
+        assert!(!ours(&format!("{}'/x/saneha'", before_the_binary("check"))));
     }
 }

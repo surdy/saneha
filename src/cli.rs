@@ -58,9 +58,9 @@ pub struct IdentityArgs {
     /// Without it the name is derived from the repository this is run in, as
     /// <repo-basename>. Every worktree of a repository derives the same name,
     /// so two live checkouts are told apart by the suffix rather than by where
-    /// they happen to sit. Under Claude Code a verb after `join` finds the
-    /// participant by its session instead, so this is only needed to name
-    /// somebody else. `SANEHA_AS=<name> saneha ...` says the same thing.
+    /// they happen to sit. Under Claude Code and Codex a verb after `join`
+    /// finds the participant by its session instead, so this is only needed to
+    /// name somebody else. `SANEHA_AS=<name> saneha ...` says the same thing.
     #[arg(long = "as", value_name = "NAME", env = "SANEHA_AS", global = true)]
     pub as_name: Option<String>,
 
@@ -71,7 +71,7 @@ pub struct IdentityArgs {
     /// still running from one that has finished. A harness that publishes
     /// neither cannot be told apart from itself, so a second session of it on
     /// this host resumes the first rather than being granted a name of its
-    /// own. Only Claude Code is recognised so far.
+    /// own. Claude Code and Codex are recognised so far.
     #[arg(long, value_name = "ID", global = true)]
     pub harness: Option<String>,
 }
@@ -107,7 +107,7 @@ pub enum Command {
     Skill,
     /// Install that skill into every harness on this machine
     Init(InitArgs),
-    /// What Claude Code's hooks run, once `init --hooks` has installed them
+    /// What a harness's hooks run, once `init --hooks` has installed them
     Hook(HookArgs),
 }
 
@@ -399,20 +399,27 @@ pub struct InitArgs {
     #[arg(long, value_name = "URL")]
     pub url: Option<String>,
 
-    /// Also add hooks to Claude Code's user settings, so that it tells an
-    /// agent about unread messages by itself
+    /// Also add hooks to a harness's user settings, so that it tells an agent
+    /// about unread messages by itself
     ///
-    /// Opt-in while the idle wake is unproven; docs/hook-spike.md is how to
-    /// prove it. Other settings and other hooks are left as they are, and a
-    /// file that is not valid JSON is refused. `--no-hooks` undoes it.
-    #[arg(long)]
-    pub hooks: bool,
+    /// For Claude Code, or for the harness named. Opt-in while the idle wake is
+    /// unproven; docs/hook-spike.md is how to prove it. Other settings and other
+    /// hooks are left as they are, and a file that is not valid JSON is refused.
+    /// `--no-hooks` undoes it. Codex runs no hook before you have approved it.
+    #[arg(long, value_name = "HARNESS", num_args = 0..=1, default_missing_value = "claude")]
+    pub hooks: Option<hook::Harness>,
 
     /// Take those hooks out again, and nothing else
     ///
     /// Only entries that run `saneha hook` and do nothing besides are removed.
-    #[arg(long, conflicts_with = "hooks")]
-    pub no_hooks: bool,
+    #[arg(
+        long,
+        value_name = "HARNESS",
+        num_args = 0..=1,
+        default_missing_value = "claude",
+        conflicts_with = "hooks"
+    )]
+    pub no_hooks: Option<hook::Harness>,
 
     /// Say what would happen and write nothing
     #[arg(long)]
@@ -437,9 +444,10 @@ pub struct HookArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum HookVerb {
-    /// PostToolUse and PostToolUseFailure: print a notice for the model when something new is unread
+    /// After a tool call: print a notice for the model when something new is unread
     Check,
-    /// Stop, with asyncRewake: hold until something new is unread, then exit 2
+    /// At the end of a turn: hold until something new is unread, then wake the session, by exiting
+    /// 2 or, with --harness codex, through `codex queue`
     Wait(HookWaitArgs),
 }
 
@@ -531,8 +539,12 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Command::Skill => done(skill()),
         Command::Init(args) => done(init(args)),
         Command::Hook(args) => Ok(match args.verb {
-            HookVerb::Check => hook::check(),
-            HookVerb::Wait(args) => hook::wait(Duration::from_secs(args.timeout), args.hold),
+            HookVerb::Check => hook::check(hook::Harness::named(identity.harness.as_deref())),
+            HookVerb::Wait(args) => hook::wait(
+                hook::Harness::named(identity.harness.as_deref()),
+                Duration::from_secs(args.timeout),
+                args.hold,
+            ),
         }),
     }
 }
@@ -632,23 +644,30 @@ fn init(args: InitArgs) -> Result<()> {
 /// They run this very binary by its full path, because a harness's `PATH` is
 /// not a shell's and a hook that cannot be found is one nobody hears from.
 fn change_hooks(home: &std::path::Path, args: &InitArgs) -> Result<Option<settings::Installed>> {
-    let path = settings::path(home);
-    if args.no_hooks {
-        return settings::remove(&path, args.dry_run).map(Some);
+    if let Some(harness) = args.no_hooks {
+        let path = settings::path(harness, home);
+        return settings::remove(harness, &path, args.dry_run).map(Some);
     }
-    if !args.hooks {
+    let Some(harness) = args.hooks else {
         return Ok(None);
-    }
+    };
+    let path = settings::path(harness, home);
     let binary = std::env::current_exe().context("could not work out where this binary is")?;
     let command = binary
         .to_str()
         .ok_or_else(|| anyhow!("{} cannot be written in JSON", binary.display()))?;
-    let installed = settings::install(&path, command, args.dry_run)?;
+    let installed = settings::install(harness, &path, command, args.dry_run)?;
     if settings::is_a_build(&binary) {
         warn(&format!(
             "the hooks run {command}, which is a Cargo build: the next build there changes what \
              every session runs. Install the binary and run `init --hooks` with that one"
         ));
+    }
+    if harness == hook::Harness::Codex && installed.action != skill::Action::UpToDate {
+        warn(
+            "Codex runs none of these until you approve them: it asks the next time it starts, \
+             and again whenever they change",
+        );
     }
     Ok(Some(installed))
 }
@@ -785,20 +804,28 @@ impl Caller {
 /// project and the harness, on this host.
 fn caller(me: &IdentityArgs) -> Result<Caller> {
     let given_harness = trimmed(me.harness.as_deref());
+    let given_name = trimmed(me.as_name.as_deref());
     let harness = match &given_harness {
         Some(given) => {
             store::validate_harness(given)?;
             given.clone()
         }
-        None => identity::detect_harness()
-            .map(|marker| marker.id.to_string())
-            .unwrap_or_else(|| identity::UNKNOWN_HARNESS.to_string()),
+        None => match identity::detect_harness() {
+            Ok(Some(marker)) => marker.id.to_string(),
+            Err(identity::Undecided) if given_name.is_none() => {
+                return Err(anyhow!(
+                    "this environment has the marks of more than one harness, and which of them \
+                     is running this cannot be told; a guess could act as another agent, so say \
+                     who you are with --as NAME"
+                ));
+            }
+            _ => identity::UNKNOWN_HARNESS.to_string(),
+        },
     };
 
     let host = identity::host(store::HOST.max);
     store::validate_host(&host)?;
 
-    let given_name = trimmed(me.as_name.as_deref());
     let name = match &given_name {
         Some(given) => given.clone(),
         None => identity::derived_name(
@@ -1932,7 +1959,7 @@ const UNREAD_BUDGET: Duration = Duration::from_secs(2);
 /// One page of messages is all it asks for, however far behind the caller is:
 /// paging through the rest would be slowest exactly when there is most to say.
 ///
-/// Having said it, it leaves word for Claude Code's hooks, which would
+/// Having said it, it leaves word for the harness's hooks, which would
 /// otherwise say the same thing beside the same tool result. That comes out of
 /// what is left of the budget, and only once the line is out: a line that was
 /// never said must not quiet the one that would have been.
