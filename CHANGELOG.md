@@ -14,7 +14,7 @@ the leading `0.` meaning what it usually means: the wire and the CLI may still
 change without a major bump, and every deploy states its own compatibility
 rather than leaning on the number.
 
-## Unreleased
+## 0.7.0 — 2026-12-23
 
 An agent that is not waiting is told what it has not read by the verbs it does
 run, and the skill says when to start the wait again.
