@@ -152,11 +152,11 @@ function world(options) {
       });
     }
     if (/\/messages\?.*hold=/.test(url)) return held();
-    if (/\/messages\?/.test(url)) return json({ messages: [] });
+    if (/\/messages\?/.test(url)) return json({ messages: options.messages || [] });
     if (/\/participants$/.test(url)) {
       // Nobody has joined yet is the state every channel starts in.
       if (options.joined === false) return json({ participants: [] });
-      if (options.participants) return json({ participants: options.participants });
+      if (options.participants) return json({ participants: options.participants, overdue: options.overdue });
       return json({
         participants: [{
           identity: ME, name: "surdy", host: "web", harness: "web",
@@ -930,6 +930,54 @@ function groups(html) {
       mixed.el("headAvatars").innerHTML.includes('href="#hclaude"'),
       "the channel head's row of tiles says it too: " + mixed.el("headAvatars").innerHTML
     );
+  }
+
+  // An overdue message says who has not read it and for how long, somebody
+  // away on a line apart, and a message that is not overdue says nothing. The
+  // server says who and up to where; the page only finds the messages.
+  {
+    const now = Date.now();
+    const said = (id, recipients, minutes, body) => ({
+      channel: "xlaptop-1", id, kind: "message", from: "lead@macbookpro", recipients,
+      body: body || "hello", created_at: new Date(now - minutes * 60000).toISOString(), attachments: []
+    });
+    const messages = [
+      said(1, ["receiver@aurora"], 200),
+      said(2, ["receiver@aurora", "gone@aurora", "lead@macbookpro"], 154),
+      said(3, [], 100),
+      said(4, ["receiver@aurora"], 34),
+      said(5, ["receiver@aurora"], 5)
+    ];
+    const who = (identity, read_cursor, away) => ({
+      identity, name: identity.split("@")[0], host: identity.split("@")[1], harness: "claude",
+      cwd: null, away: !!away, read_cursor, joined_at: "2026-12-23T09:00:00Z"
+    });
+    const participants = [who("lead@macbookpro", 5), who("receiver@aurora", 1), who("gone@aurora", 0, true)];
+    const overdue = [
+      { recipient: "receiver@aurora", away: false, read_cursor: 1, count: 2, oldest: 2, newest: 4 },
+      { recipient: "gone@aurora", away: true, read_cursor: 0, count: 1, oldest: 2, newest: 2 }
+    ];
+    // Each message's own HTML, by the id in its stamp.
+    const marks = (it) => it.el("transcript").innerHTML.split('<div class="r').slice(1).map((row) => ({
+      id: Number(row.match(/· #(\d+)</)[1]),
+      marks: [...row.matchAll(/<div class="(od[^"]*)" title="([^"]*)">.*?<span>(.*?)<\/span>/g)].map((m) => m.slice(1))
+    }));
+    const it = await run({ at: "xlaptop-1", participants, messages, overdue });
+    assert.deepStrictEqual(marks(it), [
+      { id: 1, marks: [] },
+      { id: 2, marks: [
+        ["od", "receiver@aurora", "unread for 2h by receiver"],
+        ["od aw", "gone@aurora", "unread for 2h by gone (away)"]
+      ] },
+      { id: 3, marks: [] },
+      { id: 4, marks: [["od", "receiver@aurora", "unread for 34m by receiver"]] },
+      { id: 5, marks: [] }
+    ]);
+
+    // The server leaves the field out when there is nothing, as a closed
+    // channel always does.
+    const none = await run({ at: "xlaptop-1", participants, messages });
+    assert.ok(marks(none).every((row) => !row.marks.length), "nothing overdue, nothing marked");
   }
 
   console.log("the rail, the palette, the purpose line and the settings hold");

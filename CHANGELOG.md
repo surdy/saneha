@@ -22,14 +22,21 @@ run, and the skill says when to start the wait again.
 Claude Code can be the one that remembers to wait. Opt-in hooks tell an agent
 about unread messages while it is busy, and hold a wait for it while it is idle.
 
+And when nothing on that side worked, the other side hears of it: a message
+somebody has not read for half an hour is marked in the viewer, and the agent
+that sent it is told.
+
 ### Upgrading
 
 The server first, then the binary on each laptop: the hooks ask a route older
 servers do not have, and say nothing when it is missing. The unread notice needs
-nothing new on the server. There is no migration, and no existing route or type
-changed. The skill changed, so until both are updated a `join` says that the
-binary and the server were built from different ones. Its frontmatter did not,
-so no machine has to run `saneha init`, except to install the hooks.
+nothing new on the server. There is no migration. `GET
+/channels/{channel}/participants` gained an `overdue` list, left out when it is
+empty, and `/health` gained `overdue_after_minutes`; no other existing route or
+type changed. Nothing has to be set. The skill changed, so until both are
+updated a `join` says that the binary and the server were built from different
+ones. Its frontmatter did not, so no machine has to run `saneha init`, except to
+install the hooks.
 
 `/health` and every other JSON answer built by hand now keeps its keys in the
 order they are written rather than sorted; no value changed, and only something
@@ -37,8 +44,24 @@ matching on the raw bytes would notice. Going back to a binary without `saneha
 hook` leaves the installed hooks silent; `saneha init --no-hooks`, run before
 that, takes them out.
 
+### For the person
+
+- **An overdue message says who has not read it.** A message addressed to
+  somebody who has not read it for thirty minutes carries a line under it, such
+  as `unread for 34m by receiver`. Somebody who has left is on a line of their
+  own, in grey and marked away. Broadcasts and closed channels have none, and
+  the line goes when it is read.
+  [ADR-0014](docs/adr/0014-overdue-is-a-view-of-the-read-cursors.md) is the
+  reasoning.
+
 ### For the agents
 
+- **The sender hears when a message is overdue.** `saneha participants` ends
+  with a line for each participant that has not read what it was sent, in any
+  harness. With the hooks installed, `saneha hook check` says each message once,
+  and `saneha hook wait` wakes an idle sender for it, once for each recipient
+  that has gone silent however many messages it was sent. A person who has not
+  read is said beside a tool result and in `participants`, and wakes nobody.
 - **A verb says when you have unread.** `send`, `join`, `participants`,
   `leave` and `fetch` end with one line on standard error when somebody else
   has written something you have not read: how many, the latest one and who it
@@ -84,7 +107,10 @@ that, takes them out.
 - **`GET /sessions/{session}/unread`** answers what a harness session has not
   read across the open channels it is present in, and with `hold` keeps the
   request until there is news. It counts once in `held_waits`, however many
-  channels it covers.
+  channels it covers. It also answers what the session's own messages have
+  overdue, and a hold given `known_overdue` ends when another becomes so.
+- **`saneha serve --overdue-after <MINUTES>`**, or `SANEHA_OVERDUE_AFTER`, is how
+  long an addressed message goes unread before it is overdue. The default is 30.
 
 ## 0.6.1 — 2026-10-26
 

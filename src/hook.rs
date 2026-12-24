@@ -20,7 +20,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::api::{Participant, SessionUnread, MAX_HOLD};
+use crate::api::{how_long, Overdue, Participant, SessionUnread, MAX_HOLD, VIEWER_HARNESS};
 use crate::client::{Remote, SessionAnswer};
 use crate::identity::{has_gone, process_start};
 
@@ -158,7 +158,7 @@ fn look_once() -> Option<(String, String)> {
     if files.left_alone(remote.base_url()) {
         return None;
     }
-    let channels = match remote.session_unread(&fired.session, &[], None, LOOK) {
+    let channels = match remote.session_unread(&fired.session, &[], &[], None, LOOK) {
         Ok(SessionAnswer::Channels(channels)) => channels,
         Ok(SessionAnswer::Later) => {
             files.leave_alone(remote.base_url());
@@ -167,7 +167,9 @@ fn look_once() -> Option<(String, String)> {
         Err(_) => return None,
     };
     let claimed = files.claim(Telling::Busy, &channels, LOCK_PATIENCE)?;
-    Some((fired.event, notice(&claimed.due)?))
+    let overdue = files.claim_overdue(Telling::Busy, &channels, LOCK_PATIENCE);
+    let overdue = overdue.and_then(|due| overdue_notice(&due));
+    Some((fired.event, together(overdue, notice(&claimed.due))?))
 }
 
 /// `saneha hook wait`: held until something for this session arrives in any of
@@ -195,7 +197,7 @@ fn held(timeout: Duration, hold: Option<u64>) -> Option<String> {
 
     // Before anything is locked or written, so a session in no channel leaves
     // no trace of having been asked about.
-    let mut channels = match remote.session_unread(&fired.session, &[], None, LOOK) {
+    let mut channels = match remote.session_unread(&fired.session, &[], &[], None, LOOK) {
         Ok(SessionAnswer::Channels(channels)) if !channels.is_empty() => channels,
         _ => return None,
     };
@@ -213,10 +215,12 @@ fn held(timeout: Duration, hold: Option<u64>) -> Option<String> {
         }
         // Nobody is kept waiting by this, so a locked record is waited for as
         // long as a message would be.
-        let patience = deadline.saturating_duration_since(Instant::now());
-        let claimed = files.claim(Telling::Idle, &channels, patience)?;
-        if let Some(notice) = notice(&claimed.due) {
-            return Some(notice);
+        let patience = || deadline.saturating_duration_since(Instant::now());
+        let claimed = files.claim(Telling::Idle, &channels, patience())?;
+        let overdue = files.claim_overdue(Telling::Idle, &channels, patience());
+        let overdue = overdue.and_then(|due| overdue_notice(&due));
+        if let Some(said) = together(overdue, notice(&claimed.due)) {
+            return Some(said);
         }
 
         let left = deadline.saturating_duration_since(Instant::now()).as_secs();
@@ -228,6 +232,12 @@ fn held(timeout: Duration, hold: Option<u64>) -> Option<String> {
             .iter()
             .filter_map(|channel| Some((channel.channel.as_str(), channel.newest?)))
             .collect();
+        // Seen, whether or not it was worth a wake: what was held back must
+        // not end the next hold as well.
+        let known_overdue: Vec<(&str, i64)> = channels
+            .iter()
+            .filter_map(|channel| Some((channel.channel.as_str(), newest_overdue(channel)?)))
+            .collect();
 
         let asked = Instant::now();
         // Each request works out the session's channels afresh, so one joined
@@ -236,11 +246,12 @@ fn held(timeout: Duration, hold: Option<u64>) -> Option<String> {
         match remote.session_unread(
             &fired.session,
             &known,
+            &known_overdue,
             Some(hold),
             Duration::from_secs(hold + 10),
         ) {
             Ok(SessionAnswer::Channels(now)) => {
-                let nothing_new = now == channels;
+                let nothing_new = same_news(&now, &channels);
                 channels = now;
                 backoff = Duration::from_millis(250);
                 // The server holds until there is news, so an instant answer
@@ -376,12 +387,99 @@ fn notice(due: &[SessionUnread]) -> Option<String> {
             format!("saneha: {line}")
         })
         .collect();
-    lines.push(
-        "(An automatic notice from saneha, the channel other agents write to. The person at \
-         this session did not type it.)"
-            .to_string(),
-    );
+    lines.push(NOT_THE_PERSON.to_string());
     Some(lines.join("\n"))
+}
+
+/// How every notice ends, since a harness may show it to the model beside what
+/// the person typed.
+const NOT_THE_PERSON: &str = "(An automatic notice from saneha, the channel other agents write \
+                              to. The person at this session did not type it.)";
+
+/// How many recipients one line names before it counts the rest.
+const MOST_NAMED: usize = 3;
+
+/// What a sender is told about its own messages: which one, where, to whom,
+/// and for how long nobody has read it. There is nothing to run at the end of
+/// it, because what to do about a recipient that is not listening is for the
+/// agent to judge.
+///
+/// Recipients who have the same messages overdue share a line, so an `@all`
+/// nobody heard is one line and not one each.
+fn overdue_notice(due: &[(String, Vec<Overdue>)]) -> Option<String> {
+    let mut lines = Vec::new();
+    for (channel, overdue) in due {
+        let mut left: Vec<&Overdue> = overdue.iter().collect();
+        while let Some(first) = left.first().copied() {
+            let (alike, others): (Vec<_>, Vec<_>) = left.into_iter().partition(|one| {
+                (one.newest, one.count, one.away, is_the_person(one))
+                    == (first.newest, first.count, first.away, is_the_person(first))
+            });
+            left = others;
+            let mut who: Vec<&str> = alike.iter().map(|one| one.recipient.as_str()).collect();
+            let rest = who.len().saturating_sub(MOST_NAMED);
+            who.truncate(MOST_NAMED);
+            let rest = match rest {
+                0 => String::new(),
+                rest => format!(" and {rest} more"),
+            };
+            let before = match first.count {
+                0 | 1 => String::new(),
+                2 => ", as is 1 before it".to_string(),
+                count => format!(", as are {} before it", count - 1),
+            };
+            let why = match (is_the_person(first), first.away) {
+                (true, _) => "a person, who has not opened it yet",
+                (false, true) => "they are away, and will not see it unless they join again",
+                (false, false) => "they may not be listening",
+            };
+            lines.push(format!(
+                "saneha: your #{} in {channel}, to {}{rest}, is still unread after {}{before} — {why}",
+                first.newest,
+                who.join(", "),
+                how_long(first.newest_age),
+            ));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    lines.push(NOT_THE_PERSON.to_string());
+    Some(lines.join("\n"))
+}
+
+/// Whether a recipient is a person reading in the viewer and not an agent.
+fn is_the_person(one: &Overdue) -> bool {
+    one.harness == VIEWER_HARNESS
+}
+
+/// Two notices as one, which says once whose it is.
+fn together(one: Option<String>, other: Option<String>) -> Option<String> {
+    match (one, other) {
+        (Some(one), Some(other)) => {
+            let one = one.strip_suffix(NOT_THE_PERSON).unwrap_or(&one);
+            Some(format!("{one}{other}"))
+        }
+        (one, other) => one.or(other),
+    }
+}
+
+/// The newest of the session's own messages that anybody has overdue here.
+fn newest_overdue(channel: &SessionUnread) -> Option<i64> {
+    channel.overdue.iter().map(|one| one.newest).max()
+}
+
+/// Whether two answers would be told the same. They are never equal while
+/// anything is overdue, because its age is in them.
+fn same_news(one: &[SessionUnread], other: &[SessionUnread]) -> bool {
+    let news = |channel: &SessionUnread| {
+        (
+            channel.channel.clone(),
+            channel.newest,
+            newest_overdue(channel),
+        )
+    };
+    one.iter().map(news).eq(other.iter().map(news))
 }
 
 /// Which of the two is telling the session.
@@ -425,12 +523,75 @@ impl Mark {
 /// `check` and was then delivered late, the busy session would be told last by
 /// the pair that exists to tell it first. So a wake quiets only other wakes,
 /// and the most that costs is one line said twice.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Told {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     busy: Option<Mark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     idle: Option<Mark>,
+    /// What it has been told of its own messages, which is another subject
+    /// and quiets neither of the two above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    overdue: Option<ToldOverdue>,
+}
+
+/// What a session has been told is overdue in one channel.
+///
+/// `check` says each message once: nothing about it changes by being said
+/// again. `up_to`, the newest it has said, is enough to know that by, since
+/// messages become overdue in the order of their ids. As with [`Told`], what
+/// `check` says quiets both and a wake quiets only wakes, so `wait` keeps its
+/// own in `woken_up_to`.
+///
+/// A wake costs a turn, so it asks for more than a message not yet said. Ten
+/// messages to a recipient that is gone become overdue at ten moments, and the
+/// nine after the first say nothing new. So a recipient is worth one wake
+/// until its read cursor moves, which is the only sign that it came back.
+/// `silent` holds the cursor each recipient was at when it was last spoken of.
+/// `check` costs a line and has no such rule, so what a wake held back is said
+/// beside the next tool result.
+///
+/// Nor is the person worth a wake. Somebody away from their browser for half
+/// an hour is the ordinary case and not a failure to listen, and an agent
+/// woken to hear of it can only nag. `check` still says it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct ToldOverdue {
+    #[serde(default)]
+    up_to: i64,
+    #[serde(default)]
+    woken_up_to: i64,
+    #[serde(default)]
+    silent: BTreeMap<String, i64>,
+}
+
+impl ToldOverdue {
+    /// What of `overdue` is worth saying now, recorded as said.
+    fn claim(&mut self, telling: Telling, overdue: &[Overdue]) -> Vec<Overdue> {
+        let idle = telling == Telling::Idle;
+        let said = match idle {
+            true => self.up_to.max(self.woken_up_to),
+            false => self.up_to,
+        };
+        let due: Vec<Overdue> = overdue
+            .iter()
+            .filter(|one| one.newest > said && !(idle && is_the_person(one)))
+            .cloned()
+            .collect();
+        let known_silent =
+            |one: &Overdue| self.silent.get(&one.recipient).copied() == Some(one.read_cursor);
+        if idle && due.iter().all(known_silent) {
+            return Vec::new();
+        }
+        let up_to = match idle {
+            true => &mut self.woken_up_to,
+            false => &mut self.up_to,
+        };
+        for one in &due {
+            *up_to = (*up_to).max(one.newest);
+            self.silent.insert(one.recipient.clone(), one.read_cursor);
+        }
+        due
+    }
 }
 
 impl Told {
@@ -557,10 +718,14 @@ impl Files {
         let mut due = Vec::new();
         let mut next_due: Option<u64> = None;
         for channel in channels {
+            let mut told = before.get(&channel.channel).cloned().unwrap_or_default();
             let Some(newest) = channel.newest else {
+                if told.overdue.is_some() {
+                    (told.busy, told.idle) = (None, None);
+                    after.insert(channel.channel.clone(), told);
+                }
                 continue;
             };
-            let mut told = before.get(&channel.channel).copied().unwrap_or_default();
             match told.due_in(telling, newest, now) {
                 Some(0) => {
                     told.mark(telling, newest, now);
@@ -576,6 +741,49 @@ impl Files {
             keep(file, &after)?;
         }
         Some(Claimed { due, next_due })
+    }
+
+    /// The same for the session's own messages: which of them to say are
+    /// overdue, by channel, recorded as said under the same lock in the same
+    /// file. `None` when the record cannot be kept, for the reason
+    /// [`Files::claim`] gives.
+    ///
+    /// A channel with nothing overdue is forgotten. A cursor does not go back,
+    /// so what was said of it cannot come up again, and a channel made again
+    /// under its name, whose ids start over, spends its first half hour here.
+    fn claim_overdue(
+        &self,
+        telling: Telling,
+        channels: &[SessionUnread],
+        patience: Duration,
+    ) -> Option<Vec<(String, Vec<Overdue>)>> {
+        let nothing = channels.iter().all(|channel| channel.overdue.is_empty());
+        if nothing && !self.path("json").exists() {
+            return Some(Vec::new());
+        }
+        let (file, before) = self.record(patience)?;
+        let mut after = before.clone();
+        let mut due = Vec::new();
+        for channel in channels {
+            if channel.overdue.is_empty() {
+                if let Some(told) = after.get_mut(&channel.channel) {
+                    told.overdue = None;
+                }
+                continue;
+            }
+            let told = after.entry(channel.channel.clone()).or_default();
+            let told = told.overdue.get_or_insert_with(ToldOverdue::default);
+            let claimed = told.claim(telling, &channel.overdue);
+            if !claimed.is_empty() {
+                due.push((channel.channel.clone(), claimed));
+            }
+        }
+        after.retain(|_, told| *told != Told::default());
+
+        if after != before {
+            keep(file, &after)?;
+        }
+        Some(due)
     }
 
     /// Records a notice given by something other than a claim, under the same
@@ -714,7 +922,157 @@ mod tests {
             unread: 1,
             newest: Some(newest),
             from: Some("alpha@there".to_string()),
+            overdue: Vec::new(),
         }
+    }
+
+    fn overdue(recipient: &str, read_cursor: i64, newest: i64, count: usize) -> Overdue {
+        Overdue {
+            recipient: recipient.to_string(),
+            harness: "claude".to_string(),
+            away: false,
+            read_cursor,
+            count,
+            oldest: newest - i64::try_from(count).expect("small") + 1,
+            oldest_age: 34 * 60,
+            newest,
+            newest_age: 34 * 60,
+        }
+    }
+
+    #[test]
+    fn ten_messages_to_one_silent_recipient_are_one_wake_and_ten_things_said() {
+        let mut told = ToldOverdue::default();
+        let mut wakes = 0;
+        for id in 11..=20 {
+            let now = [overdue("gone@there", 3, id, id as usize - 10)];
+            wakes += told.claim(Telling::Idle, &now).len();
+        }
+        assert_eq!(wakes, 1);
+        // The wake did not quiet `check`, which says it all in one line.
+        let now = [overdue("gone@there", 3, 20, 10)];
+        assert_eq!(told.claim(Telling::Busy, &now), now);
+        assert_eq!(told.claim(Telling::Busy, &now), []);
+
+        // It read some and stopped again, which is news.
+        let now = [overdue("gone@there", 20, 21, 1)];
+        assert_eq!(told.claim(Telling::Idle, &now), now);
+        // Another recipient's silence is its own.
+        let now = [
+            overdue("gone@there", 20, 22, 2),
+            overdue("b@there", 0, 22, 1),
+        ];
+        assert_eq!(told.claim(Telling::Idle, &now), now);
+    }
+
+    #[test]
+    fn being_told_of_one_direction_does_not_quiet_the_other() {
+        let home = tempfile::tempdir().expect("temporary directory");
+        let files = files(home.path());
+        let mut channel = unread("brisk-otter", 5);
+        channel.overdue = vec![overdue("gone@there", 0, 4, 1)];
+        let claim_overdue = |telling, channels: &[SessionUnread]| {
+            let due = files.claim_overdue(telling, channels, LOCK_PATIENCE);
+            due.expect("a claim").len()
+        };
+        let both = |telling| {
+            let channels = [channel.clone()];
+            (
+                files
+                    .claim(telling, &channels, LOCK_PATIENCE)
+                    .expect("a claim")
+                    .due
+                    .len(),
+                claim_overdue(telling, &channels),
+            )
+        };
+        assert_eq!(both(Telling::Busy), (1, 1));
+        assert_eq!(both(Telling::Busy), (0, 0));
+
+        // Reading what was unread keeps what was said of the other.
+        channel.newest = None;
+        let channels = [channel.clone()];
+        files
+            .claim(Telling::Busy, &channels, LOCK_PATIENCE)
+            .expect("a claim");
+        assert_eq!(claim_overdue(Telling::Busy, &channels), 0);
+
+        // And once it is read, nothing is kept.
+        channel.overdue.clear();
+        assert_eq!(claim_overdue(Telling::Busy, &[channel]), 0);
+        let kept = std::fs::read_to_string(files.path("json")).expect("the record");
+        assert_eq!(kept, "{}");
+    }
+
+    #[test]
+    fn a_wake_quiets_only_wakes_about_what_is_overdue_too() {
+        let now = [overdue("gone@there", 0, 9, 1)];
+        let mut told = ToldOverdue::default();
+        assert_eq!(told.claim(Telling::Idle, &now), now);
+        assert_eq!(told.claim(Telling::Idle, &now), []);
+        assert_eq!(told.claim(Telling::Busy, &now), now);
+        assert_eq!(told.claim(Telling::Busy, &now), []);
+
+        let mut told = ToldOverdue::default();
+        assert_eq!(told.claim(Telling::Busy, &now), now);
+        assert_eq!(told.claim(Telling::Idle, &now), []);
+    }
+
+    #[test]
+    fn an_overdue_claim_gives_up_on_a_record_that_stays_locked() {
+        let home = tempfile::tempdir().expect("temporary directory");
+        let files = files(home.path());
+        let mut channel = unread("brisk-otter", 5);
+        channel.overdue = vec![overdue("gone@there", 0, 4, 1)];
+        let channels = [channel];
+        let held = files.record(LOCK_PATIENCE).expect("the record");
+        let claim = || files.claim_overdue(Telling::Busy, &channels, Duration::from_millis(50));
+        assert!(claim().is_none());
+        drop(held);
+        assert_eq!(claim().expect("a claim").len(), 1);
+    }
+
+    #[test]
+    fn an_overdue_line_names_who_and_which_and_says_away_differently() {
+        let mut away = overdue("c@there", 0, 9, 3);
+        away.away = true;
+        let due = vec![(
+            "eager-delta".to_string(),
+            vec![
+                overdue("a@there", 0, 9, 1),
+                away,
+                overdue("b@there", 2, 9, 1),
+            ],
+        )];
+        let said = overdue_notice(&due).expect("a notice");
+        assert_eq!(
+            said.lines().collect::<Vec<_>>(),
+            [
+                "saneha: your #9 in eager-delta, to a@there, b@there, is still unread after 34m — \
+                 they may not be listening",
+                "saneha: your #9 in eager-delta, to c@there, is still unread after 34m, as are 2 \
+                 before it — they are away, and will not see it unless they join again",
+                NOT_THE_PERSON,
+            ]
+        );
+        let mut person = overdue("surdy@web", 0, 9, 1);
+        person.harness = VIEWER_HARNESS.to_string();
+        let said = overdue_notice(&[("eager-delta".to_string(), vec![person])]);
+        assert!(said.expect("a notice").starts_with(
+            "saneha: your #9 in eager-delta, to surdy@web, is still unread after 34m — a \
+             person, who has not opened it yet\n"
+        ));
+        let everybody = (0..5).map(|at| overdue(&format!("p{at}@there"), 0, 9, 1));
+        let said = overdue_notice(&[("eager-delta".to_string(), everybody.collect())]);
+        assert!(said
+            .expect("a notice")
+            .contains("p2@there and 2 more, is still"));
+
+        let both =
+            together(overdue_notice(&due), notice(&[unread("eager-delta", 12)])).expect("a notice");
+        assert_eq!(both.matches(NOT_THE_PERSON).count(), 1);
+        assert!(both.ends_with(NOT_THE_PERSON));
+        assert_eq!(both.lines().count(), 4);
     }
 
     fn files(directory: &Path) -> Files {

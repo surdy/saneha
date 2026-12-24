@@ -11,7 +11,7 @@ use clap::{Args, Parser, Subcommand};
 
 use crate::api::{
     Channel, ChannelCounts, ChannelState, JoinRequest, Left, Message, MessageKind, NewMessage,
-    Participant, ParticipantList, DEFAULT_MESSAGE_LIMIT, DEFAULT_WAIT_TIMEOUT, MAX_HOLD,
+    Overdue, Participant, ParticipantList, DEFAULT_MESSAGE_LIMIT, DEFAULT_WAIT_TIMEOUT, MAX_HOLD,
 };
 use crate::client::{JoinAnswer, Remote, Waiting, URL_ENV};
 use crate::config;
@@ -139,6 +139,21 @@ pub struct ServeArgs {
         value_parser = clap::value_parser!(u32).range(1..)
     )]
     pub close_quiet_after: Option<u32>,
+
+    /// Call a message overdue once somebody it is addressed to has left it
+    /// unread for this many minutes
+    ///
+    /// The viewer marks an overdue message, `saneha participants` says who has
+    /// not read what, and the hooks tell a sender once. A closed channel has
+    /// none, nor does a message addressed to nobody.
+    #[arg(
+        long,
+        value_name = "MINUTES",
+        env = "SANEHA_OVERDUE_AFTER",
+        default_value_t = server::DEFAULT_OVERDUE_AFTER,
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub overdue_after: u32,
 }
 
 #[derive(Debug, Args)]
@@ -693,6 +708,7 @@ fn serve(args: ServeArgs) -> Result<()> {
             store,
             server::Options {
                 close_quiet_after_days: args.close_quiet_after,
+                overdue_after_minutes: args.overdue_after,
             },
         )
         .await
@@ -1033,7 +1049,10 @@ fn acting_as_fetched(remote: &Remote, channel: &str, caller: &Caller) -> Result<
 
 fn participants(args: ParticipantsArgs, me: &IdentityArgs) -> Result<()> {
     let remote = Remote::from_env()?;
-    let participants = remote.list_participants(&args.channel)?;
+    let ParticipantList {
+        participants,
+        overdue,
+    } = remote.participant_list(&args.channel)?;
     // Listing needs no identity, so one that cannot be worked out costs the
     // notice and not the listing.
     let mine = caller(me).ok().and_then(|caller| {
@@ -1043,9 +1062,12 @@ fn participants(args: ParticipantsArgs, me: &IdentityArgs) -> Result<()> {
     if args.json {
         say(&serde_json::to_string_pretty(&ParticipantList {
             participants,
+            overdue,
         })?)?;
     } else {
-        write_out(&participant_table(&args.channel, &participants))?;
+        let mut table = participant_table(&args.channel, &participants);
+        table.push_str(&overdue_lines(&overdue));
+        write_out(&table)?;
     }
     if let Some((caller, mine)) = mine {
         say_if_unread(&remote, &args.channel, caller, move |_| Some(mine));
@@ -2149,6 +2171,34 @@ fn participant_table(channel: &str, participants: &[Participant]) -> String {
             away(participant),
             participant.read_cursor.to_string(),
             participant.joined_at,
+        ));
+    }
+    out
+}
+
+/// What goes under the `participants` table when somebody has not read what
+/// they were sent: a line each, and nothing at all when nobody has anything
+/// overdue. Whoever sent it, since the table is about the channel.
+fn overdue_lines(overdue: &[Overdue]) -> String {
+    let mut out = String::new();
+    for one in overdue {
+        let what = if one.count == 1 {
+            format!("#{}, sent to them", one.newest)
+        } else {
+            format!(
+                "{} messages sent to them, #{} to #{}, the first",
+                one.count, one.oldest, one.newest
+            )
+        };
+        let who = if one.away {
+            format!("{} is away and has", one.recipient)
+        } else {
+            format!("{} has", one.recipient)
+        };
+        out.push_str(&format!(
+            "{}{who} not read {what} {} ago\n",
+            if out.is_empty() { "\n" } else { "" },
+            crate::api::how_long(one.oldest_age),
         ));
     }
     out
