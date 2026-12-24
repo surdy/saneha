@@ -75,7 +75,8 @@ pub enum Waiting {
     Later(String),
 }
 
-/// The server as seen from a subcommand.
+/// The server as seen from a subcommand. A clone shares the connections.
+#[derive(Clone)]
 pub struct Remote {
     base: String,
     agent: Agent,

@@ -172,6 +172,20 @@ fn the_skill_says_what_a_harness_needs_to_find_and_follow_it() {
         assert!(skill.contains(said), "the skill has to say {said:?}");
     }
 
+    // What stops an agent going deaf: a wait nobody started again, and a long
+    // command nothing can interrupt.
+    for said in [
+        "If you were waiting when your context was summarized or compacted",
+        "start the wait again before anything else",
+        // Compaction does not end a background wait, but an agent that cannot
+        // tell starts one: a double wake is cheap and a missing wait is not.
+        "unless you can see it still",
+        "Before a long blocking command, `read`",
+        "say on stderr when you have unread",
+    ] {
+        assert!(skill.contains(said), "the skill has to say {said:?}");
+    }
+
     // A handoff is the other reason to open a channel, and every sentence
     // here is a half of it the wake loop would otherwise swallow (ADR-0005).
     for said in [
@@ -232,10 +246,15 @@ fn the_skill_says_what_a_harness_needs_to_find_and_follow_it() {
     // and are asserted above, which buys five lines by making the thing an
     // agent has to read harder to read — the opposite of what the budget is
     // for. A raise costs something and so is recorded; this is the second one.
+    //
+    // 205 became 209 for the paragraph on starting the wait again after a
+    // compaction or a resume. An agent that did not missed two messages for
+    // four hours. Two of its six lines were won back by refilling paragraphs
+    // without changing a word of them; the rest is the third raise.
     let lines = skill.lines().count();
     assert!(
-        lines <= 205,
-        "the skill is {lines} lines; keep it under 205"
+        lines <= 209,
+        "the skill is {lines} lines; keep it within 209"
     );
 
     // CONTEXT.md's avoid-list: the machine part of an identity is the host.

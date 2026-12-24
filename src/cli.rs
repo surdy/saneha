@@ -10,8 +10,8 @@ use anyhow::{anyhow, Context, Result};
 use clap::{Args, Parser, Subcommand};
 
 use crate::api::{
-    Channel, ChannelCounts, ChannelState, JoinRequest, Message, NewMessage, Participant,
-    ParticipantList, DEFAULT_WAIT_TIMEOUT, MAX_HOLD,
+    Channel, ChannelCounts, ChannelState, JoinRequest, Left, Message, MessageKind, NewMessage,
+    Participant, ParticipantList, DEFAULT_MESSAGE_LIMIT, DEFAULT_WAIT_TIMEOUT, MAX_HOLD,
 };
 use crate::client::{JoinAnswer, Remote, Waiting, URL_ENV};
 use crate::config;
@@ -43,11 +43,12 @@ pub struct Cli {
 ///
 /// These two are global, so `saneha --as reviewer read brisk-otter` and
 /// `saneha read brisk-otter --as reviewer` are the same command, and a verb
-/// with no participant behind it — `new`, `list`, `fetch`, `delete` — takes
-/// them and ignores them. A skill that was granted a name passes it to
-/// everything it runs rather than remembering which verbs have a caller
-/// (issue #32: they used to be per-verb, and the four that lacked them failed
-/// with a usage error).
+/// with no participant behind it — `new`, `delete` — takes them and ignores
+/// them. `list`, `participants` and `fetch` need nobody either, and use them
+/// only to say what that participant has not read. A skill that was granted a
+/// name passes it to everything it runs rather than remembering which verbs
+/// have a caller (issue #32: they used to be per-verb, and the four that
+/// lacked them failed with a usage error).
 #[derive(Debug, Args, Clone, Default)]
 pub struct IdentityArgs {
     /// The name half of this identity, as `saneha join` works it out
@@ -408,11 +409,11 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Command::New(args) => done(new(args)),
         Command::List(args) => done(list(args, &identity)),
         Command::Join(args) => done(join(args, &identity)),
-        Command::Participants(args) => done(participants(args)),
+        Command::Participants(args) => done(participants(args, &identity)),
         Command::Send(args) => done(send(args, &identity)),
         Command::Read(args) => done(read(args, &identity)),
         Command::Wait(args) => wait(args, &identity),
-        Command::Fetch(args) => done(fetch(args)),
+        Command::Fetch(args) => done(fetch(args, &identity)),
         Command::Leave(args) => done(leave(args, &identity)),
         Command::Close(args) => done(close(args, &identity)),
         Command::Delete(args) => done(delete(args)),
@@ -600,6 +601,7 @@ fn given_identity(me: &IdentityArgs) -> Result<Option<String>> {
 /// way wherever it is asked for. `send` and `read` act as a participant, so
 /// they have to arrive at the identity `join` was granted rather than at one
 /// of their own.
+#[derive(Clone)]
 struct Caller {
     name: String,
     host: String,
@@ -681,7 +683,7 @@ fn join(args: JoinArgs, me: &IdentityArgs) -> Result<()> {
         harness,
         harness_given,
         name_given,
-    } = caller;
+    } = caller.clone();
 
     let cwd = std::env::current_dir()
         .context("could not read the working directory to record with the join")?
@@ -802,6 +804,9 @@ fn join(args: JoinArgs, me: &IdentityArgs) -> Result<()> {
             joined.identity
         ));
     }
+    say_if_unread(&remote, &args.channel, caller, move |_| {
+        Some(joined.participant)
+    });
     Ok(())
 }
 
@@ -881,15 +886,26 @@ fn acting_as_fetched(remote: &Remote, channel: &str, caller: &Caller) -> Result<
     acting_as(channel, caller, &participants)
 }
 
-fn participants(args: ParticipantsArgs) -> Result<()> {
+fn participants(args: ParticipantsArgs, me: &IdentityArgs) -> Result<()> {
     let remote = Remote::from_env()?;
     let participants = remote.list_participants(&args.channel)?;
+    // Listing needs no identity, so one that cannot be worked out costs the
+    // notice and not the listing.
+    let mine = caller(me).ok().and_then(|caller| {
+        let mine = own_row(&args.channel, &caller, &participants)?;
+        Some((caller, mine))
+    });
     if args.json {
-        return say(&serde_json::to_string_pretty(&ParticipantList {
+        say(&serde_json::to_string_pretty(&ParticipantList {
             participants,
-        })?);
+        })?)?;
+    } else {
+        write_out(&participant_table(&args.channel, &participants))?;
     }
-    write_out(&participant_table(&args.channel, &participants))
+    if let Some((caller, mine)) = mine {
+        say_if_unread(&remote, &args.channel, caller, move |_| Some(mine));
+    }
+    Ok(())
 }
 
 /// The marker that says the body is on standard input, so a multi-line
@@ -935,11 +951,23 @@ fn send(args: SendArgs, me: &IdentityArgs) -> Result<()> {
     )?;
 
     if args.json {
-        say(&serde_json::to_string_pretty(&message)?)
+        say(&serde_json::to_string_pretty(&message)?)?;
     } else {
         // Only the id, so `ID=$(saneha send ...)` is safe.
-        say(&message.id.to_string())
+        say(&message.id.to_string())?;
     }
+
+    // Asked after the send rather than taken from the listing before it: the
+    // uploads sit between the two, and a sender that was caught up has just
+    // had its cursor carried to its own message, which ends this here.
+    let channel = args.channel.clone();
+    say_if_unread(&remote, &args.channel, caller, move |remote| {
+        let me = remote
+            .participant(&channel, message.from.as_deref()?)
+            .ok()??;
+        (me.read_cursor < message.id).then_some(me)
+    });
+    Ok(())
 }
 
 /// The body as it was given: the words joined with single spaces, or standard
@@ -1041,7 +1069,7 @@ fn read(args: ReadArgs, me: &IdentityArgs) -> Result<()> {
 /// is a hard link, which fails if anything is there and is the refusal itself;
 /// with `--force` it is a rename, which replaces whatever is there in one step
 /// and only once there is something to replace it with.
-fn fetch(args: FetchArgs) -> Result<()> {
+fn fetch(args: FetchArgs, me: &IdentityArgs) -> Result<()> {
     let remote = Remote::from_env()?;
     // The answer carries the name the file was attached under and leaves the
     // body unread, so the destination is known, and can be refused, before any
@@ -1074,7 +1102,16 @@ fn fetch(args: FetchArgs) -> Result<()> {
             return Err(err);
         }
     };
-    say(&format!("{shown}  {}", human_size(size)))
+    say(&format!("{shown}  {}", human_size(size)))?;
+
+    // A fetch needs no identity either, so none is not a failure.
+    if let Ok(caller) = caller(me) {
+        let (channel, asking) = (args.channel.clone(), caller.clone());
+        say_if_unread(&remote, &args.channel, caller, move |remote| {
+            own_row(&channel, &asking, &remote.list_participants(&channel).ok()?)
+        });
+    }
+    Ok(())
 }
 
 /// Puts the downloaded file in place.
@@ -1279,10 +1316,25 @@ fn leave(args: LeaveArgs, me: &IdentityArgs) -> Result<()> {
     let left = remote.leave(&args.channel, &identity)?;
 
     if args.json {
-        return say(&serde_json::to_string_pretty(&left)?);
+        say(&serde_json::to_string_pretty(&left)?)?;
+    } else {
+        say(&leave_line(&left))?;
     }
+    // Leaving is the last moment this session is sure to be looking, so what
+    // it never read is worth saying then. Only by the leave that landed: the
+    // second of two has nothing to add to the first.
+    if left.left {
+        say_if_unread(&remote, &args.channel, caller, move |_| {
+            Some(left.participant)
+        });
+    }
+    Ok(())
+}
+
+/// What `leave` says it did.
+fn leave_line(left: &Left) -> String {
     let channel = &left.channel;
-    say(&match (left.left, left.channel_state) {
+    match (left.left, left.channel_state) {
         (true, _) => format!("{} left {channel}", left.identity),
         // A closed channel takes no more messages, and a leave is one, so
         // there was nothing to write and nothing to change.
@@ -1292,7 +1344,7 @@ fn leave(args: LeaveArgs, me: &IdentityArgs) -> Result<()> {
         (false, ChannelState::Open) => {
             format!("{} was already away in {channel}", left.identity)
         }
-    })
+    }
 }
 
 /// Closes a channel.
@@ -1661,6 +1713,104 @@ fn warn(line: &str) {
     let stderr = std::io::stderr();
     let mut err = stderr.lock();
     let _ = writeln!(err, "saneha: {line}");
+}
+
+/// How long a verb that has already done its work will wait to find out
+/// whether anything is unread. The whole of the asking has to fit in it,
+/// however many requests that takes.
+const UNREAD_BUDGET: Duration = Duration::from_secs(2);
+
+/// Says so, once, on standard error, when the caller of a verb that has just
+/// succeeded has messages in that channel it has not read.
+///
+/// An agent that did not start its wait again hears nothing, however often it
+/// uses the channel in other ways. This is the verbs it does run telling it.
+///
+/// `look` answers with the caller as a participant, from whatever the verb was
+/// already told where that will do, or with nothing when there is nothing to
+/// say. Every failure is silence, and the asking happens on a thread of its
+/// own so that a slow server costs [`UNREAD_BUDGET`] and not the client's
+/// timeout: the verb worked, and nothing here may change that.
+///
+/// One page of messages is all it asks for, however far behind the caller is:
+/// paging through the rest would be slowest exactly when there is most to say.
+fn say_if_unread(
+    remote: &Remote,
+    channel: &str,
+    caller: Caller,
+    look: impl FnOnce(&Remote) -> Option<Participant> + Send + 'static,
+) {
+    let (tell, told) = std::sync::mpsc::channel();
+    let (remote, channel) = (remote.clone(), channel.to_string());
+    let asking = std::thread::Builder::new().spawn(move || {
+        let line = look(&remote).and_then(|me| {
+            let page = remote
+                .messages(&channel, me.read_cursor, DEFAULT_MESSAGE_LIMIT)
+                .ok()?;
+            unread_line(&channel, &caller, &me, &page)
+        });
+        let _ = tell.send(line);
+    });
+    if asking.is_err() {
+        return;
+    }
+    if let Ok(Some(line)) = told.recv_timeout(UNREAD_BUDGET) {
+        warn(&line);
+    }
+}
+
+/// The caller's own row among the participants, or nothing when it is not in
+/// the channel or [`acting_as`] would refuse to say who it is.
+fn own_row(channel: &str, caller: &Caller, participants: &[Participant]) -> Option<Participant> {
+    let identity = acting_as(channel, caller, participants).ok()?;
+    participants
+        .iter()
+        .find(|participant| participant.identity == identity)
+        .cloned()
+}
+
+/// The one line about what `me` has not read, or nothing when that is nothing
+/// anybody else wrote. Joins, leaves and closes are unread like any message,
+/// but nobody is waiting on an answer to one, so they are not counted.
+///
+/// `page` is the first page after the read cursor. A full one does not say
+/// what is after it, so neither the count nor the latest message is known, and
+/// the line says `500+` and names no latest. It says so whoever wrote that
+/// page, because what is past it may be from somebody else.
+///
+/// The command it ends in is one that reads as `me`: it carries `--as` unless
+/// a bare `saneha read` would find this participant by itself (ADR-0010).
+fn unread_line(
+    channel: &str,
+    caller: &Caller,
+    me: &Participant,
+    page: &[Message],
+) -> Option<String> {
+    let what = if page.len() >= DEFAULT_MESSAGE_LIMIT {
+        format!("{DEFAULT_MESSAGE_LIMIT}+ unread in {channel}")
+    } else {
+        let unread: Vec<&Message> = page
+            .iter()
+            .filter(|message| {
+                message.kind == MessageKind::Message && !message.written_by(&me.identity)
+            })
+            .collect();
+        let latest = unread.last()?;
+        format!(
+            "{} unread in {channel}, latest #{} from {}",
+            unread.len(),
+            latest.id,
+            latest.from.as_deref().unwrap_or("unknown"),
+        )
+    };
+    let found_bare =
+        !caller.name_given && (looks_itself_up(caller) || caller.identity() == me.identity);
+    let named = if found_bare {
+        String::new()
+    } else {
+        format!(" --as {}", me.name)
+    };
+    Some(format!("{what} — saneha read {channel}{named}"))
 }
 
 /// The `list` output: aligned columns, purpose last so it can run long.
