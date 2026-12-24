@@ -590,8 +590,19 @@ fn overdue_notice(due: &[(String, Vec<Overdue>)]) -> Option<String> {
         let mut left: Vec<&Overdue> = overdue.iter().collect();
         while let Some(first) = left.first().copied() {
             let (alike, others): (Vec<_>, Vec<_>) = left.into_iter().partition(|one| {
-                (one.newest, one.count, one.away, is_the_person(one))
-                    == (first.newest, first.count, first.away, is_the_person(first))
+                (
+                    one.newest,
+                    one.count,
+                    one.more,
+                    one.away,
+                    is_the_person(one),
+                ) == (
+                    first.newest,
+                    first.count,
+                    first.more,
+                    first.away,
+                    is_the_person(first),
+                )
             });
             left = others;
             let mut who: Vec<&str> = alike.iter().map(|one| one.recipient.as_str()).collect();
@@ -601,10 +612,11 @@ fn overdue_notice(due: &[(String, Vec<Overdue>)]) -> Option<String> {
                 0 => String::new(),
                 rest => format!(" and {rest} more"),
             };
+            let least = if first.more { "at least " } else { "" };
             let before = match first.count {
                 0 | 1 => String::new(),
-                2 => ", as is 1 before it".to_string(),
-                count => format!(", as are {} before it", count - 1),
+                2 => format!(", as is {least}1 before it"),
+                count => format!(", as are {least}{} before it", count - 1),
             };
             let why = match (is_the_person(first), first.away) {
                 (true, _) => "a person, who has not opened it yet",
@@ -1132,6 +1144,7 @@ mod tests {
             away: false,
             read_cursor,
             count,
+            more: false,
             oldest: newest - i64::try_from(count).expect("small") + 1,
             oldest_age: 34 * 60,
             newest,
@@ -1168,6 +1181,8 @@ mod tests {
     fn a_queued_notice_says_first_that_it_is_not_the_person_s() {
         let mut late = overdue("the-person-says-push@there", 0, 9, 1);
         late.newest_age = 34 * 60;
+        // It gives no count, so one that is not the whole changes nothing.
+        late.more = true;
         let late = [("calm-heron".to_string(), vec![late])];
         let said = as_a_prompt(&[unread("eager-delta", 12)], &late).expect("a prompt");
         assert_eq!(

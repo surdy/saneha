@@ -8,7 +8,7 @@
 //! the versioned migration list below, run at every start, so an older file is
 //! brought forward without any separate step.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension};
 use crate::api::{
     Attachment, Channel, ChannelCounts, ChannelDetail, ChannelState, Closed, Deleted, JoinRequest,
     Joined, Left, Message, MessageKind, Overdue, Participant, SessionUnread, MAX_BODY,
-    MAX_MESSAGE_LIMIT,
+    MAX_MESSAGE_LIMIT, VIEWER_HARNESS,
 };
 use crate::mention::{self, Candidate, Unresolved};
 use crate::slug;
@@ -583,6 +583,7 @@ impl Store {
                 present: 0,
                 joins: 0,
                 read_cursor: None,
+                overdue: false,
             }),
             Err(err) if is_unique_violation(&err) => {
                 Err(StoreError::ChannelExists(name.to_string()))
@@ -1442,6 +1443,38 @@ impl Store {
         Ok(read_overdue(&conn, channel, None, after)?.0)
     }
 
+    /// The open channels where an agent that is present has something overdue,
+    /// by name: what the viewer marks in its channel list (ADR-0014).
+    ///
+    /// Neither somebody away nor a person counts here. The first will never
+    /// read it, so a finished handoff would be marked for good, and the second
+    /// has an unread badge.
+    ///
+    /// Messages become overdue in the order of their ids, so it is enough to
+    /// look at the oldest one waiting on each participant, and the rest of
+    /// what it has not read costs nothing.
+    pub fn channels_overdue(&self, after: u32) -> Result<HashSet<String>, StoreError> {
+        let conn = self.conn();
+        let mut statement = conn.prepare_cached(
+            "SELECT c.name FROM channels c
+              WHERE c.state = 'open' AND EXISTS (
+                    SELECT 1 FROM participants p
+                     WHERE p.channel_id = c.id AND p.away = 0 AND p.harness <> ?2
+                       AND (SELECT m.created_at FROM recipients r
+                             CROSS JOIN messages m ON m.channel_id = r.channel_id
+                                                  AND m.id = r.message_id
+                             WHERE r.participant_id = p.id AND r.channel_id = c.id
+                               AND r.message_id > p.read_cursor AND m.from_participant <> p.id
+                             ORDER BY r.message_id LIMIT 1)
+                           <= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?1))",
+        )?;
+        let rows = statement.query_map(
+            rusqlite::params![format!("-{after} minutes"), VIEWER_HARNESS],
+            |row| row.get(0),
+        )?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Fills in what the session's own messages have overdue in each of
     /// `channels`, and answers with how many seconds it is until another of
     /// them becomes so, if one is on its way.
@@ -1456,6 +1489,10 @@ impl Store {
         channels: &mut [SessionUnread],
     ) -> Result<Option<u64>, StoreError> {
         let conn = self.conn();
+        // One read for all of it: a statement on its own takes the file's lock
+        // and gives it back, and this runs one for each recipient in each
+        // channel.
+        let conn = conn.unchecked_transaction()?;
         let mut next: Option<u64> = None;
         for channel in channels {
             let (overdue, soonest) = read_overdue(&conn, &channel.channel, Some(session), after)?;
@@ -1983,82 +2020,253 @@ fn read_messages(
         .collect()
 }
 
+/// How many of the messages waiting on one recipient are looked at to count
+/// what it has overdue. More than this is said as "or more".
+const OVERDUE_LOOK: i64 = 50;
+
 /// What each recipient in an open channel has overdue, and in how many seconds
 /// the next message becomes so. With a `session`, only what that session
-/// wrote, under any name, counts.
+/// wrote, under any name, counts, and only then is the second one worked out.
 ///
-/// It starts from the participants and reads, for each, only the recipient
-/// rows after its read cursor, off `recipients_participant`. So it costs what
-/// is addressed and unread, not what the transcript holds: in a channel where
-/// everybody has read, that is nothing. `CROSS JOIN` is SQLite's way of being
-/// told to keep that order.
+/// Who, how far each has read, and the newest are exact. The count and the
+/// oldest come from the newest [`OVERDUE_LOOK`] messages waiting on each
+/// recipient, and [`Overdue::more`] says when there were others. A bound on
+/// the ids looked at would not do: an `@all` is a row for each participant,
+/// so it would still be that bound for every one of them.
+///
+/// It starts from the participants and seeks, for each, the recipient rows
+/// after its read cursor, off `recipients_participant`. In a channel where
+/// everybody has read there are none, and it stops there. `CROSS JOIN` is
+/// SQLite's way of being told to keep that order.
 ///
 /// Nobody is waiting on the sender to read its own message, so an `@all`
 /// counts for everyone but whoever wrote it.
+///
+/// The statements are cached, because `hook check` asks after every tool call,
+/// and where nothing is overdue the parsing is most of what this costs.
 fn read_overdue(
     conn: &Connection,
     channel: &str,
     session: Option<&str>,
     after: u32,
 ) -> Result<(Vec<Overdue>, Option<u64>), StoreError> {
-    // Cached, because `hook check` asks after every tool call, and where nothing
-    // is overdue the parsing is most of what this costs.
-    let mut statement = conn.prepare_cached(
-        "WITH due AS MATERIALIZED (SELECT CAST(strftime('%s', 'now') AS INTEGER) AS now,
-                     strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?2) AS cutoff)
-         SELECT p.identity, p.away, p.read_cursor,
-                COUNT(*) FILTER (WHERE m.created_at <= due.cutoff),
-                MIN(m.id) FILTER (WHERE m.created_at <= due.cutoff),
-                MAX(m.id) FILTER (WHERE m.created_at <= due.cutoff),
-                due.now - strftime('%s', MIN(m.created_at) FILTER (WHERE m.created_at <= due.cutoff)),
-                due.now - strftime('%s', MAX(m.created_at) FILTER (WHERE m.created_at <= due.cutoff)),
-                strftime('%s', MIN(m.created_at) FILTER (WHERE m.created_at > due.cutoff))
-                    - strftime('%s', due.cutoff),
-                p.harness
-           FROM due
-          CROSS JOIN channels c
-          CROSS JOIN participants p ON p.channel_id = c.id
-          CROSS JOIN recipients r ON r.participant_id = p.id AND r.channel_id = c.id
-                                 AND r.message_id > p.read_cursor
-          CROSS JOIN messages m ON m.channel_id = c.id AND m.id = r.message_id
-          WHERE c.name = ?1 AND c.state = 'open' AND m.from_participant <> p.id
-            AND (?3 IS NULL
-                 OR (p.session_id IS NOT ?3
-                     AND EXISTS (SELECT 1 FROM participants me
-                                  WHERE me.id = m.from_participant AND me.session_id = ?3)))
-          GROUP BY p.id ORDER BY p.id",
+    let mut waiting = conn.prepare_cached(
+        "SELECT c.id, p.id, p.identity, p.harness, p.away, p.read_cursor
+           FROM channels c CROSS JOIN participants p ON p.channel_id = c.id
+          WHERE c.name = ?1 AND c.state = 'open' AND (?2 IS NULL OR p.session_id IS NOT ?2)
+            AND EXISTS (SELECT 1 FROM recipients r
+                         WHERE r.participant_id = p.id AND r.channel_id = c.id
+                           AND r.message_id > p.read_cursor)
+          ORDER BY p.id",
     )?;
-    let mut rows = statement.query(rusqlite::params![
-        channel,
-        format!("-{after} minutes"),
-        session
-    ])?;
-    let mut overdue = Vec::new();
-    let mut next: Option<u64> = None;
-    // A clock that was set back can make any of these negative.
+    let waiting = waiting
+        .query_map(rusqlite::params![channel, session], |row| {
+            Ok(Waiting {
+                channel_id: row.get(0)?,
+                id: row.get(1)?,
+                identity: row.get(2)?,
+                harness: row.get(3)?,
+                away: row.get(4)?,
+                read_cursor: row.get(5)?,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let Some(channel_id) = waiting.first().map(|one| one.channel_id) else {
+        return Ok((Vec::new(), None));
+    };
+    let floor = waiting.iter().map(|one| one.read_cursor).min().unwrap_or(0);
+
+    // The newest message old enough to be overdue, found once for all of them,
+    // so that a burst of the last half hour is not walked for each.
+    let (now, cutoff, edge): (i64, String, i64) = conn
+        .prepare_cached(
+            "WITH due AS MATERIALIZED (SELECT CAST(strftime('%s', 'now') AS INTEGER) AS now,
+                         strftime('%Y-%m-%dT%H:%M:%SZ', 'now', ?2) AS cutoff)
+             SELECT now, cutoff,
+                    COALESCE((SELECT id FROM messages
+                               WHERE channel_id = ?1 AND created_at <= cutoff
+                               ORDER BY id DESC LIMIT 1), 0)
+               FROM due",
+        )?
+        .query_row(
+            rusqlite::params![channel_id, format!("-{after} minutes")],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+
+    // The limit is written in and not bound: SQLite plans for the value of a
+    // bound limit, so it would plan again for each recipient, which cost more
+    // than everything else here.
+    let mut newest_first = conn.prepare_cached(&format!(
+        "SELECT m.id,
+                CASE WHEN m.created_at <= ?5 AND m.from_participant <> ?1
+                      AND (?6 IS NULL
+                           OR ?6 IS (SELECT session_id FROM participants WHERE id = m.from_participant))
+                     THEN ?7 - strftime('%s', m.created_at) END
+           FROM recipients r
+          CROSS JOIN messages m ON m.channel_id = r.channel_id AND m.id = r.message_id
+          WHERE r.participant_id = ?1 AND r.channel_id = ?2
+            AND r.message_id > ?3 AND r.message_id <= ?4
+          ORDER BY r.message_id DESC LIMIT {}",
+        OVERDUE_LOOK + 1
+    ))?;
+    // What the sender in question wrote, newest first: read at most once, and
+    // only when a recipient's newest are all somebody else's.
+    let mut written: Option<Vec<Written>> = None;
+    // A clock that was set back can make an age negative.
     let unsigned = |value: i64| u64::try_from(value).unwrap_or_default();
-    while let Some(row) = rows.next()? {
-        next = next
-            .into_iter()
-            .chain(row.get::<_, Option<i64>>(8)?.map(unsigned))
-            .min();
-        let count: i64 = row.get(3)?;
-        if count == 0 {
-            continue;
+    let mut overdue = Vec::new();
+    for one in waiting {
+        let mut rows = newest_first.query(rusqlite::params![
+            one.id,
+            channel_id,
+            one.read_cursor,
+            edge,
+            cutoff,
+            session,
+            now,
+        ])?;
+        let (mut looked, mut lowest, mut count, mut more) = (0, edge + 1, 0, false);
+        // The newest and the oldest of them, each with its age.
+        let mut ends: Option<((i64, i64), (i64, i64))> = None;
+        while let Some(row) = rows.next()? {
+            if looked == OVERDUE_LOOK {
+                more = true;
+                break;
+            }
+            looked += 1;
+            lowest = row.get(0)?;
+            // No age is a message that does not count.
+            if let Some(age) = row.get(1)? {
+                let this = (lowest, age);
+                count += 1;
+                ends = Some((ends.map_or(this, |(newest, _)| newest), this));
+            }
         }
+        if ends.is_none() && more {
+            if written.is_none() {
+                written = Some(read_written(
+                    conn, channel_id, floor, edge, &cutoff, now, session,
+                )?);
+            }
+            // The two lists are walked against each other, each going straight
+            // to where the other is, so what costs is the shorter of them.
+            let mut below = lowest - 1;
+            for it in written.iter().flatten() {
+                if it.id > below || it.from == one.id {
+                    continue;
+                }
+                match addressed_up_to(conn, channel_id, one.id, it.id)? {
+                    Some(id) if id <= one.read_cursor => break,
+                    None => break,
+                    Some(id) if id == it.id => {
+                        count = 1;
+                        ends = Some(((id, it.age), (id, it.age)));
+                        break;
+                    }
+                    Some(id) => below = id,
+                }
+            }
+        }
+        let Some((newest, oldest)) = ends else {
+            continue;
+        };
         overdue.push(Overdue {
-            recipient: row.get(0)?,
-            harness: row.get(9)?,
-            away: row.get(1)?,
-            read_cursor: row.get(2)?,
-            count: usize::try_from(count).unwrap_or_default(),
-            oldest: row.get(4)?,
-            newest: row.get(5)?,
-            oldest_age: unsigned(row.get(6)?),
-            newest_age: unsigned(row.get(7)?),
+            recipient: one.identity,
+            harness: one.harness,
+            away: one.away,
+            read_cursor: one.read_cursor,
+            count,
+            more,
+            oldest: oldest.0,
+            oldest_age: unsigned(oldest.1),
+            newest: newest.0,
+            newest_age: unsigned(newest.1),
         });
     }
-    Ok((overdue, next))
+
+    let Some(session) = session else {
+        return Ok((overdue, None));
+    };
+    let next: Option<i64> = conn
+        .prepare_cached(
+            "SELECT strftime('%s', m.created_at) - strftime('%s', ?3) FROM messages m
+              WHERE m.channel_id = ?1 AND m.id > MAX(?2, ?4)
+                AND ?5 IS (SELECT session_id FROM participants WHERE id = m.from_participant)
+                AND EXISTS (SELECT 1 FROM recipients r CROSS JOIN participants p ON p.id = r.participant_id
+                             WHERE r.channel_id = m.channel_id AND r.message_id = m.id
+                               AND p.read_cursor < m.id AND p.session_id IS NOT ?5)
+              ORDER BY m.id LIMIT 1",
+        )?
+        .query_row(
+            rusqlite::params![channel_id, edge, cutoff, floor, session],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok((overdue, next.map(unsigned)))
+}
+
+/// A participant with something addressed to it after its read cursor.
+struct Waiting {
+    channel_id: i64,
+    id: i64,
+    identity: String,
+    harness: String,
+    away: bool,
+    read_cursor: i64,
+}
+
+/// A message old enough to be overdue: which, whose, and how many seconds ago.
+struct Written {
+    id: i64,
+    from: i64,
+    age: i64,
+}
+
+/// Every message in a stretch of a transcript that is old enough to be
+/// overdue, newest first, and with a `session` only those it wrote.
+fn read_written(
+    conn: &Connection,
+    channel_id: i64,
+    floor: i64,
+    edge: i64,
+    cutoff: &str,
+    now: i64,
+    session: Option<&str>,
+) -> Result<Vec<Written>, StoreError> {
+    let mut statement = conn.prepare_cached(
+        "SELECT id, from_participant, ?6 - strftime('%s', created_at) FROM messages
+          WHERE channel_id = ?1 AND id > ?2 AND id <= ?3 AND kind = 'message'
+            AND (?5 IS NULL OR from_participant IN
+                    (SELECT id FROM participants WHERE channel_id = ?1 AND session_id = ?5))
+            AND created_at <= ?4
+          ORDER BY id DESC",
+    )?;
+    let rows = statement.query_map(
+        rusqlite::params![channel_id, floor, edge, cutoff, session, now],
+        |row| {
+            Ok(Written {
+                id: row.get(0)?,
+                from: row.get(1)?,
+                age: row.get(2)?,
+            })
+        },
+    )?;
+    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+}
+
+/// The newest message addressed to a participant that is not after `message`.
+fn addressed_up_to(
+    conn: &Connection,
+    channel_id: i64,
+    participant: i64,
+    message: i64,
+) -> Result<Option<i64>, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT MAX(message_id) FROM recipients
+              WHERE participant_id = ?1 AND channel_id = ?2 AND message_id <= ?3",
+        )?
+        .query_row([participant, channel_id, message], |row| row.get(0))?)
 }
 
 /// The message a key has already written in this channel, if it wrote one.
@@ -2746,6 +2954,7 @@ fn build_channel(row: ChannelRow) -> Result<Channel, StoreError> {
         present,
         joins,
         read_cursor: None,
+        overdue: false,
     })
 }
 

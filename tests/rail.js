@@ -221,6 +221,7 @@ function world(options) {
     matches: false,
     addEventListener: (type, fn) => watchers.push(fn)
   };
+  const beats = [];
   const sandbox = {
     document,
     // The menu is placed against the handle and pulled back inside the window,
@@ -252,7 +253,7 @@ function world(options) {
     crypto,
     setTimeout,
     clearTimeout,
-    setInterval: () => 0,
+    setInterval: (fn) => beats.push(fn),
     clearInterval() {}
   };
   sandbox.window.document = document;
@@ -261,6 +262,11 @@ function world(options) {
     sandbox,
     kept,
     requests,
+    /// The timer the page refreshes the channel list on, going off.
+    async beat() {
+      for (const fn of beats) fn();
+      await this.settle();
+    },
     el: byId,
     rail: () => byId("channelList").innerHTML,
     /// One row's handle, clicked: the menu the page then builds is the last
@@ -978,6 +984,40 @@ function groups(html) {
     // channel always does.
     const none = await run({ at: "xlaptop-1", participants, messages });
     assert.ok(marks(none).every((row) => !row.marks.length), "nothing overdue, nothing marked");
+  }
+
+  // A channel where something is overdue carries a clock, which is neither the
+  // weight nor the badge of an unread one, and says so in the words of the
+  // button that opens it. It goes on the list's own beat.
+  {
+    const base = { state: "open", purpose: null, newest_id: 4, read_cursor: 4, present: 2, joins: 2 };
+    const channels = [
+      { ...base, name: "both", read_cursor: 1, overdue: true },
+      { ...base, name: "calm" },
+      { ...base, name: "due", overdue: true },
+      { ...base, name: "over", state: "closed", overdue: true }
+    ];
+    const marks = (it) => it.rail().split('data-channel="').slice(1).map((row) => {
+      const button = row.match(/<button type="button" class="op".*?<\/button>/)[0];
+      return [
+        row.slice(0, row.indexOf('"')),
+        /<span class="due" title="[^"]*overdue[^"]*"><svg[^>]*><use href="#ck">/.test(row),
+        /<span class="vh">[^<]*overdue/.test(button),
+        row.includes('class="bdg"')
+      ];
+    });
+    const it = await run({ channels, showClosed: true });
+    assert.deepStrictEqual(marks(it), [
+      ["both", true, true, true],
+      ["calm", false, false, false],
+      ["due", true, true, false],
+      ["over", false, false, false]
+    ]);
+    assert.ok(!rows(it.rail()).find((row) => row.name === "due").classes.includes("un"));
+
+    delete channels[2].overdue;
+    await it.beat();
+    assert.deepStrictEqual(marks(it)[2], ["due", false, false, false], "read, and so gone without a reload");
   }
 
   console.log("the rail, the palette, the purpose line and the settings hold");

@@ -2209,7 +2209,13 @@ fn participant_table(channel: &str, participants: &[Participant]) -> String {
 fn overdue_lines(overdue: &[Overdue]) -> String {
     let mut out = String::new();
     for one in overdue {
-        let what = if one.count == 1 {
+        let what = if one.more {
+            // The first was not looked for, so it is the last that has an age.
+            format!(
+                "{} or more messages sent to them, the last #{}",
+                one.count, one.newest
+            )
+        } else if one.count == 1 {
             format!("#{}, sent to them", one.newest)
         } else {
             format!(
@@ -2225,7 +2231,11 @@ fn overdue_lines(overdue: &[Overdue]) -> String {
         out.push_str(&format!(
             "{}{who} not read {what} {} ago\n",
             if out.is_empty() { "\n" } else { "" },
-            crate::api::how_long(one.oldest_age),
+            crate::api::how_long(if one.more {
+                one.newest_age
+            } else {
+                one.oldest_age
+            }),
         ));
     }
     out
@@ -2474,6 +2484,7 @@ mod tests {
             present: 0,
             joins: 0,
             read_cursor: None,
+            overdue: false,
         }
     }
 

@@ -323,6 +323,10 @@ const ON: &[(&str, &str)] = &[
     ("--rail-sel-fg", "--rail-sel"),
     ("--rail-sel-sub", "--rail-sel"),
     ("--rail-badge-fg", "--rail-badge"),
+    // the clock on a channel with something overdue, on each of the three
+    ("--rail-due", "--rail"),
+    ("--rail-due", "--rail2"),
+    ("--rail-due", "--rail-sel"),
 ];
 
 /// Every pair above clears WCAG AA for body text in both themes.

@@ -52,7 +52,7 @@
   --rail: #202737; --rail2: #2b3346; --rail-fg: #e9ecf3; --rail-muted: #b6c0d1;
   --rail-head: #98a4ba; --rail-line: #303a4c;
   --rail-sel: #2c50cc; --rail-sel-fg: #ffffff; --rail-sel-sub: #d2dcff;
-  --rail-badge: #4668e0; --rail-badge-fg: #ffffff;
+  --rail-badge: #4668e0; --rail-badge-fg: #ffffff; --rail-due: #ffc9bd;
   --rail-btn: #2e3749; --rail-btn-line: #3d4759;
 }
 /* One small palette, hashed from the host, so every machine in a channel has
@@ -86,7 +86,7 @@
   --rail: #090c11; --rail2: #151a22; --rail-fg: #dfe4ec; --rail-muted: #99a3b3;
   --rail-head: #7a8494; --rail-line: #1a2029;
   --rail-sel: #2b3c7d; --rail-sel-fg: #dee6ff; --rail-sel-sub: #9db0ec;
-  --rail-badge: #5f7cf0; --rail-badge-fg: #0b1020;
+  --rail-badge: #5f7cf0; --rail-badge-fg: #0b1020; --rail-due: #ffb3a3;
   --rail-btn: #171d26; --rail-btn-line: #262e3a;
   }
 [data-theme="dark"] .h0 { --hb: #79cec4; --hi: #082a27 }
@@ -211,6 +211,9 @@ button, input, textarea { font: inherit; color: inherit }
   font-family: var(--mono); font-size: 11px; font-weight: 600; display: flex; align-items: center; justify-content: center; margin-top: 1px;
 }
 .ch.on .bdg { background: rgba(255,255,255,.22); color: var(--rail-sel-fg) }
+/* overdue is the clock its message carries, and words for who cannot see it */
+.due { flex: 0 0 auto; display: flex; height: 21px; align-items: center; color: var(--rail-due) }
+.vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
 /* one handle per row, over the space the badge uses, on hover or focus */
 .more2 {
   width: 26px; height: 26px; flex: 0 0 26px; display: none; align-items: center; justify-content: center;
@@ -452,7 +455,7 @@ dialog p { font-size: 12px; color: var(--muted); margin: 8px 0 0 }
   #who { width: 30px; padding: 0; justify-content: center }
   /* the channels screen is the rail at full width: the tint does more work
      here than anywhere, because it is the whole screen */
-  #channels { display: none; width: auto; flex: 1 }
+  #channels { display: none; width: auto; min-width: 0; flex: 1 }
   #app.vc #channels { display: flex }
   #app.vc main { display: none }
   #app.vc { background: var(--rail) }
@@ -1189,11 +1192,13 @@ dialog p { font-size: 12px; color: var(--muted); margin: 8px 0 0 }
     const unread = !closed && behind(channel) > 0;
     const cls = ["ch", on ? "on" : "", closed ? "cl" : "", unread ? "un" : ""].filter(Boolean).join(" ");
     const mark = closed ? icon("sk") : '<span class="hs">#</span>';
-    const count = unread ? '<span class="bdg">' + behind(channel) + "</span>" : "";
+    const due = !closed && channel.overdue;
+    const count = (due ? '<span class="due" title="An agent here has an overdue message">' + icon("ck") + "</span>" : "") + (unread ? '<span class="bdg">' + behind(channel) + "</span>" : "");
     return '<div class="' + cls + '" data-channel="' + esc(channel.name) + '">' +
       mark +
       '<span class="cc"><button type="button" class="op" data-open="' + esc(channel.name) + '">' +
       '<span class="cn">' + esc(channel.name) + '</span>' +
+      (due ? '<span class="vh">An agent here has an overdue message.</span>' : "") +
       '<span class="cp">' + esc(channel.purpose || "no purpose") + "</span></button></span>" +
       count +
       '<button type="button" class="more2" data-menu="' + esc(channel.name) + '" aria-label="More for ' +
