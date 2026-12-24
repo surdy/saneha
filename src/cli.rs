@@ -446,8 +446,8 @@ pub struct HookArgs {
 pub enum HookVerb {
     /// After a tool call: print a notice for the model when something new is unread
     Check,
-    /// At the end of a turn: hold until something new is unread, then wake the session, by exiting
-    /// 2 or, with --harness codex, through `codex queue`
+    /// At the end of a turn: hold until something for this agent or for nobody in particular is
+    /// unread, then wake the session, by exiting 2 or, with --harness codex, through `codex queue`
     Wait(HookWaitArgs),
 }
 

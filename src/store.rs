@@ -1397,6 +1397,21 @@ impl Store {
                 AND from_participant NOT IN
                     (SELECT id FROM participants WHERE channel_id = ?1 AND session_id = ?3)",
         )?;
+        // From the newest back, so it stops at the first that is for the session.
+        // `@all` was expanded to recipients when it was written.
+        let mut for_it = conn.prepare(
+            "SELECT m.id FROM messages m
+              WHERE m.channel_id = ?1 AND m.id > ?2 AND m.kind = 'message'
+                AND m.from_participant NOT IN
+                    (SELECT id FROM participants WHERE channel_id = ?1 AND session_id = ?3)
+                AND (NOT EXISTS (SELECT 1 FROM recipients r
+                                  WHERE r.channel_id = ?1 AND r.message_id = m.id)
+                     OR EXISTS (SELECT 1 FROM recipients r
+                                  JOIN participants p ON p.id = r.participant_id
+                                 WHERE r.channel_id = ?1 AND r.message_id = m.id
+                                   AND p.session_id = ?3))
+              ORDER BY m.id DESC LIMIT 1",
+        )?;
         let mut author = conn.prepare(
             "SELECT p.identity FROM messages m JOIN participants p ON p.id = m.from_participant
               WHERE m.channel_id = ?1 AND m.id = ?2",
@@ -1421,12 +1436,21 @@ impl Store {
                     .optional()?,
                 None => None,
             };
+            let newest_for_it: Option<i64> = match newest {
+                Some(_) => for_it
+                    .query_row(rusqlite::params![channel_id, cursor, session], |row| {
+                        row.get(0)
+                    })
+                    .optional()?,
+                None => None,
+            };
             channels.push(SessionUnread {
                 channel,
                 identity: row.get(2)?,
                 unread: usize::try_from(count).unwrap_or_default(),
                 newest,
                 from,
+                newest_for_it: newest.map(|_| newest_for_it.unwrap_or_default()),
                 overdue: Vec::new(),
             });
         }

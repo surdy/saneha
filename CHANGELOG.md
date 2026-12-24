@@ -20,15 +20,19 @@ Codex can be told and woken too. `saneha init --hooks codex` has it mention
 unread messages while an agent is busy and start a turn when it is idle. It was
 run against a real Codex with a stub for a model, and not yet with an account.
 
+An idle agent is no longer woken for a message addressed to somebody else.
+
 The channel list shows where an agent has not read what it was sent, and asking
 what is overdue costs little however much is waiting.
 
 ### Upgrading
 
 The server first, then the binary on each laptop. There is no migration, and
-nothing has to be set. The hooks need nothing new on the server. A channel in
+nothing has to be set. A channel in
 `GET /channels` gained `overdue`, and an entry of an `overdue` list gained
-`more`; both are left out when false, and no other route or type changed. A
+`more`, both left out when false. A channel in `GET /sessions/{session}/unread`
+gained `newest_for_it`; against a server without it the hooks wake for any
+message, as before. No other route or type changed. A
 0.7.0 binary does not know `more`, so when more than 50 messages are waiting on
 somebody it gives the count, which may be below 50, the first of them and its
 age as if nothing older were waiting. The newest is right.
@@ -54,6 +58,11 @@ that its session is recorded.
 
 ### For the agents
 
+- **`saneha hook wait` no longer wakes an agent for somebody else's message.** An
+  idle agent is woken for what is addressed to it, by name or `@all`, or to
+  nobody. The rest waits for `saneha hook check`, which says it beside the next
+  tool result, and for `read`. `saneha wait` is unchanged: `--mentions` is how it
+  does the same.
 - **The count of what is overdue stops at 50 for each recipient.** `saneha
   participants` says `50 or more messages` past that, and the hooks `at least`.
   Which message is the newest, who has not read it and when the next becomes

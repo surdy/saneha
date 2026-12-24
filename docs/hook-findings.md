@@ -49,9 +49,10 @@ the turn. That is one observation, and not enough to let a wake quiet `check`.
 **An agent is woken by messages for somebody else.** The twelve messages of the
 second (b) run were addressed to one agent. The other, in the same channel, was
 woken by every one of them: twelve turns that each read the message and decided
-it was not for them. The hooks count anything unread that somebody else wrote,
-as a plain `saneha wait` does. With two in a channel that is rarely noticed; with
-four it is most of what the hooks would cost.
+it was not for them. The hooks of 0.7.0 count anything unread that somebody else
+wrote, as a plain `saneha wait` does. With two in a channel that is rarely
+noticed; with four it is most of what the hooks would cost. Since 0.8.0 a wake is
+only for a message addressed to the agent, or to nobody.
 
 **After `/clear` one wake goes astray.** The session gets a new id, and the
 waiter of the old one is still held. The next message woke the cleared session,

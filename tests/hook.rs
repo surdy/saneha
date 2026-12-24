@@ -191,7 +191,7 @@ fn the_lookup_covers_every_open_channel_the_session_is_present_in() {
         body,
         serde_json::json!({"channels": [
             {"channel": "calm-heron", "identity": "worker@here", "unread": 1, "newest": 3,
-             "from": "lead@here"},
+             "from": "lead@here", "newest_for_it": 3},
             {"channel": "eager-delta", "identity": "beta@here", "unread": 0},
         ]})
     );
@@ -318,6 +318,39 @@ fn wait_is_woken_by_a_message_in_any_channel_and_by_nothing_else() {
     assert_eq!(ended.code, Some(2));
     assert!(ended.err.contains("in calm-heron"), "{}", ended.err);
     assert_eq!(server.held_waits(), 0);
+}
+
+#[test]
+fn wait_is_not_woken_by_what_is_for_somebody_else_and_check_still_says_it() {
+    let (server, remote) = conversation();
+    join(&remote, "eager-delta", "gamma", None);
+    // Before the wait and during it, since the two are looked at differently.
+    send(&remote, "eager-delta", "lead@here", "@gamma one");
+    let mut waiting = wait(&server, &[]);
+    server.wait_until_holding(1);
+    send(&remote, "eager-delta", "lead@here", "@gamma two");
+    std::thread::sleep(SETTLE);
+    assert!(waiting.running(), "both are for gamma");
+    assert!(context(&check(&server)).contains("2 unread in eager-delta"));
+
+    send(&remote, "eager-delta", "lead@here", "@beta three");
+    assert_eq!(waiting.finish().code, Some(2));
+}
+
+#[test]
+fn a_message_for_the_session_wakes_it_from_behind_one_that_is_not() {
+    for body in ["@beta one", "@all one", "one, to nobody in particular"] {
+        let (server, remote) = conversation();
+        join(&remote, "eager-delta", "gamma", None);
+        send(&remote, "eager-delta", "lead@here", body);
+        send(&remote, "eager-delta", "lead@here", "@gamma two");
+        let ended = wait(&server, &[]).finish();
+        assert_eq!(ended.code, Some(2), "{body}");
+        assert!(ended.err.contains("2 unread"), "{}", ended.err);
+        // It is one wake, whatever is sent to somebody else after it.
+        send(&remote, "eager-delta", "lead@here", "@gamma three");
+        wait(&server, &["--timeout", "1"]).finish().silent();
+    }
 }
 
 #[test]
