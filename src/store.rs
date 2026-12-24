@@ -16,7 +16,7 @@ use rusqlite::{Connection, OptionalExtension};
 
 use crate::api::{
     Attachment, Channel, ChannelCounts, ChannelDetail, ChannelState, Closed, Deleted, JoinRequest,
-    Joined, Left, Message, MessageKind, Participant, MAX_BODY, MAX_MESSAGE_LIMIT,
+    Joined, Left, Message, MessageKind, Participant, SessionUnread, MAX_BODY, MAX_MESSAGE_LIMIT,
 };
 use crate::mention::{self, Candidate, Unresolved};
 use crate::slug;
@@ -1367,6 +1367,67 @@ impl Store {
                 _ => return Ok((kept, state)),
             }
         }
+    }
+
+    /// Every open channel a harness session is present in, and what it has not
+    /// read there from anybody else (ADR-0013).
+    ///
+    /// The session is found by the id `join` recorded, across channels, the way
+    /// a verb finds itself inside one (ADR-0010). An unknown session is an
+    /// empty list and not an error: most sessions that ask have never joined
+    /// anything. One that joined a channel under two names is answered for
+    /// once, as the first of them still present, and neither name's messages
+    /// count as somebody else's.
+    ///
+    /// There is no index on `session_id`. The scan is over participants, a row
+    /// per join there has ever been, and not over messages.
+    pub fn session_unread(&self, session: &str) -> Result<Vec<SessionUnread>, StoreError> {
+        let conn = self.conn();
+        let mut present = conn.prepare(
+            "SELECT c.id, c.name, p.identity, p.read_cursor
+               FROM participants p JOIN channels c ON c.id = p.channel_id
+              WHERE p.session_id = ?1 AND p.away = 0 AND c.state = 'open'
+              ORDER BY c.name, p.id",
+        )?;
+        let mut unread = conn.prepare(
+            "SELECT COUNT(*), MAX(id) FROM messages
+              WHERE channel_id = ?1 AND id > ?2 AND kind = 'message'
+                AND from_participant NOT IN
+                    (SELECT id FROM participants WHERE channel_id = ?1 AND session_id = ?3)",
+        )?;
+        let mut author = conn.prepare(
+            "SELECT p.identity FROM messages m JOIN participants p ON p.id = m.from_participant
+              WHERE m.channel_id = ?1 AND m.id = ?2",
+        )?;
+
+        let mut channels: Vec<SessionUnread> = Vec::new();
+        let mut rows = present.query([session])?;
+        while let Some(row) = rows.next()? {
+            let channel_id: i64 = row.get(0)?;
+            let channel: String = row.get(1)?;
+            let cursor: i64 = row.get(3)?;
+            if channels.last().is_some_and(|last| last.channel == channel) {
+                continue;
+            }
+            let (count, newest): (i64, Option<i64>) = unread
+                .query_row(rusqlite::params![channel_id, cursor, session], |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+            let from = match newest {
+                Some(newest) => author
+                    .query_row([channel_id, newest], |row| row.get(0))
+                    .optional()?,
+                None => None,
+            };
+            channels.push(SessionUnread {
+                channel,
+                identity: row.get(2)?,
+                unread: usize::try_from(count).unwrap_or_default(),
+                newest,
+                from,
+            });
+        }
+        Ok(channels)
     }
 
     /// Moves a participant's read cursor to `read_cursor` and returns the

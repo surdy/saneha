@@ -499,6 +499,49 @@ pub struct Waited {
     pub channel_state: ChannelState,
 }
 
+/// The query of `GET /sessions/{session}/unread`: what a harness session has
+/// not read, across every channel it is present in.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionQuery {
+    /// How long the server may hold this request open while there is no news,
+    /// in seconds, capped at [`MAX_HOLD`] and floored at one. Absent means
+    /// answer at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<u64>,
+    /// The newest unread message the caller already knows of in each channel,
+    /// as `brisk-otter:156,calm-heron:3`. A held request ends when a channel's
+    /// newest is not the one named here, so mail that was announced and is
+    /// still unread does not end every hold the moment it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known: Option<String>,
+}
+
+/// One channel a session is present in, and what it has not read there.
+///
+/// Only messages written by somebody else count. A join, a leave and the
+/// session's own words are unread to `read`, and are not worth interrupting
+/// anybody for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionUnread {
+    pub channel: String,
+    /// The identity the session holds in it.
+    pub identity: String,
+    pub unread: usize,
+    /// The newest of them, and who wrote it. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub newest: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+/// The body of `GET /sessions/{session}/unread`. Every open channel the
+/// session is present in is here, read or not: an empty list is a session with
+/// nothing to wait on, which is not the same as one with nothing unread.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionUnreadList {
+    pub channels: Vec<SessionUnread>,
+}
+
 /// The longest the server holds one wait request open before answering `204`
 /// and letting the caller ask again.
 ///

@@ -21,7 +21,12 @@ const HARNESS_ENV: &[&str] = &[
     "CLAUDECODE",
     "CLAUDE_CODE_SESSION_ID",
     "CLAUDE_PID",
+    "CLAUDE_CODE_ENTRYPOINT",
     "SANEHA_AS",
+    // Where `init --hooks` writes, and where `hook` keeps its record: both are
+    // the throwaway home's, and neither may be the home of whoever runs this.
+    "CLAUDE_CONFIG_DIR",
+    "XDG_STATE_HOME",
 ];
 
 pub struct TestServer {

@@ -15,8 +15,10 @@ use crate::api::{
 };
 use crate::client::{JoinAnswer, Remote, Waiting, URL_ENV};
 use crate::config;
+use crate::hook;
 use crate::identity;
 use crate::server;
+use crate::settings;
 use crate::skill;
 use crate::store::{self, Store};
 
@@ -105,6 +107,8 @@ pub enum Command {
     Skill,
     /// Install that skill into every harness on this machine
     Init(InitArgs),
+    /// What Claude Code's hooks run, once `init --hooks` has installed them
+    Hook(HookArgs),
 }
 
 #[derive(Debug, Args)]
@@ -380,6 +384,21 @@ pub struct InitArgs {
     #[arg(long, value_name = "URL")]
     pub url: Option<String>,
 
+    /// Also add hooks to Claude Code's user settings, so that it tells an
+    /// agent about unread messages by itself
+    ///
+    /// Opt-in while the idle wake is unproven; docs/hook-spike.md is how to
+    /// prove it. Other settings and other hooks are left as they are, and a
+    /// file that is not valid JSON is refused. `--no-hooks` undoes it.
+    #[arg(long)]
+    pub hooks: bool,
+
+    /// Take those hooks out again, and nothing else
+    ///
+    /// Only entries that run `saneha hook` and do nothing besides are removed.
+    #[arg(long, conflicts_with = "hooks")]
+    pub no_hooks: bool,
+
     /// Say what would happen and write nothing
     #[arg(long)]
     pub dry_run: bool,
@@ -389,9 +408,61 @@ pub struct InitArgs {
     pub json: bool,
 }
 
+#[derive(Debug, Args)]
+#[command(
+    after_help = "Both read the hook's JSON on standard input for the session they are about, and \
+                  look at every open channel that session has joined and not left. A session in \
+                  none, a server that cannot be reached, or anything else going wrong is exit 0 \
+                  with nothing printed. Neither moves a read cursor."
+)]
+pub struct HookArgs {
+    #[command(subcommand)]
+    pub verb: HookVerb,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HookVerb {
+    /// PostToolUse and PostToolUseFailure: print a notice for the model when something new is unread
+    Check,
+    /// Stop, with asyncRewake: hold until something new is unread, then exit 2
+    Wait(HookWaitArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct HookWaitArgs {
+    /// Give up after this many seconds and exit 0. The default ends a minute
+    /// before the timeout `init --hooks` gives the hook
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = settings::WAIT_TIMEOUT - 60,
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
+    pub timeout: u64,
+
+    /// How long one request may be held, for the tests, as in `saneha wait`
+    #[arg(
+        long,
+        value_name = "SECS",
+        hide = true,
+        value_parser = clap::value_parser!(u64).range(1..),
+    )]
+    pub hold: Option<u64>,
+}
+
 /// Parses the command line and runs it.
+///
+/// A usage error is exit 2 everywhere but under `hook`, where 2 is what wakes
+/// a session: there it is 1, which a harness reports and carries on from.
 pub fn run() -> Result<ExitCode> {
-    execute(Cli::parse())
+    match Cli::try_parse() {
+        Ok(cli) => execute(cli),
+        Err(err) if err.use_stderr() && std::env::args_os().nth(1) == Some("hook".into()) => {
+            let _ = err.print();
+            Ok(ExitCode::FAILURE)
+        }
+        Err(err) => err.exit(),
+    }
 }
 
 /// Runs an already-parsed command line.
@@ -419,6 +490,10 @@ pub fn execute(cli: Cli) -> Result<ExitCode> {
         Command::Delete(args) => done(delete(args)),
         Command::Skill => done(skill()),
         Command::Init(args) => done(init(args)),
+        Command::Hook(args) => Ok(match args.verb {
+            HookVerb::Check => hook::check(),
+            HookVerb::Wait(args) => hook::wait(Duration::from_secs(args.timeout), args.hold),
+        }),
     }
 }
 
@@ -447,14 +522,32 @@ fn init(args: InitArgs) -> Result<()> {
     // error rather than a line lost under the list of pointers that did land.
     let saved = save_url(args.url.as_deref(), args.dry_run)?;
 
+    let hooks = change_hooks(&home, &args)?;
+
     if args.json {
-        let answer = serde_json::json!({"skills": outcomes, "url": saved});
+        let answer = serde_json::json!({"skills": outcomes, "url": saved, "hooks": hooks});
         write_out(&format!("{}\n", serde_json::to_string_pretty(&answer)?))?;
         return failures(&outcomes);
     }
 
     if let Some(saved) = &saved {
         say(&format!("{} {}", saved.action, saved.path.display()))?;
+    }
+    if let Some(hooks) = &hooks {
+        let running = hooks
+            .command
+            .as_ref()
+            .map(|command| format!("  (running {command})"));
+        say(&format!(
+            "hooks {}{}  {}{}",
+            if args.dry_run { "dry run: " } else { "" },
+            match (hooks.action, &running) {
+                (skill::Action::UpToDate, None) => "not installed",
+                (action, _) => action.word(),
+            },
+            hooks.path.display(),
+            running.unwrap_or_default()
+        ))?;
     }
 
     if outcomes.is_empty() {
@@ -491,6 +584,33 @@ fn init(args: InitArgs) -> Result<()> {
     }
     write_out(&lines)?;
     failures(&outcomes)
+}
+
+/// Adds the hooks or takes them out, when either was asked for, and only then
+/// (ADR-0013).
+///
+/// They run this very binary by its full path, because a harness's `PATH` is
+/// not a shell's and a hook that cannot be found is one nobody hears from.
+fn change_hooks(home: &std::path::Path, args: &InitArgs) -> Result<Option<settings::Installed>> {
+    let path = settings::path(home);
+    if args.no_hooks {
+        return settings::remove(&path, args.dry_run).map(Some);
+    }
+    if !args.hooks {
+        return Ok(None);
+    }
+    let binary = std::env::current_exe().context("could not work out where this binary is")?;
+    let command = binary
+        .to_str()
+        .ok_or_else(|| anyhow!("{} cannot be written in JSON", binary.display()))?;
+    let installed = settings::install(&path, command, args.dry_run)?;
+    if settings::is_a_build(&binary) {
+        warn(&format!(
+            "the hooks run {command}, which is a Cargo build: the next build there changes what \
+             every session runs. Install the binary and run `init --hooks` with that one"
+        ));
+    }
+    Ok(Some(installed))
 }
 
 /// The exit code an install earns: an error naming how many did not land, so

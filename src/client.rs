@@ -20,8 +20,8 @@ use crate::api::{
     attachment_filename, attachment_is_empty, attachment_too_large, decode_filename,
     encode_filename, ApiError, Attachment, Channel, ChannelDetail, ChannelList, ChannelState,
     CloseRequest, Closed, CursorUpdate, Deleted, JoinRequest, Joined, Left, Message, MessageList,
-    NewMessage, Participant, ParticipantList, PurposeRequest, Waited, DEFAULT_CONTENT_TYPE,
-    DEFAULT_MESSAGE_LIMIT, FILENAME_HEADER, MAX_ATTACHMENT,
+    NewMessage, Participant, ParticipantList, PurposeRequest, SessionUnread, SessionUnreadList,
+    Waited, DEFAULT_CONTENT_TYPE, DEFAULT_MESSAGE_LIMIT, FILENAME_HEADER, MAX_ATTACHMENT,
 };
 
 /// The environment variable that points every subcommand at the server.
@@ -73,6 +73,15 @@ pub enum Waiting {
     /// now: it is stopping, or it is not there. Ask again shortly, in these
     /// words if it never comes back.
     Later(String),
+}
+
+/// What a question about a whole session came back with.
+#[derive(Debug)]
+pub enum SessionAnswer {
+    /// Every open channel the session is present in, as it stands now.
+    Channels(Vec<SessionUnread>),
+    /// The server is stopping, or not there. Ask again later.
+    Later,
 }
 
 /// The server as seen from a subcommand. A clone shares the connections.
@@ -472,6 +481,49 @@ impl Remote {
         } else {
             Err(anyhow!(message))
         }
+    }
+
+    /// What a harness session has not read, across the channels it is present
+    /// in. With `hold`, the server keeps the request until a channel's newest
+    /// unread message is not the one `known` names for it, or the hold elapses;
+    /// either way the answer is how things stand at that moment.
+    ///
+    /// `within` is the whole of the time an attempt may take. This is asked
+    /// from a hook, where what is right for a verb is far too long.
+    pub fn session_unread(
+        &self,
+        session: &str,
+        known: &[(&str, i64)],
+        hold: Option<u64>,
+        within: Duration,
+    ) -> Result<SessionAnswer> {
+        let known = known
+            .iter()
+            .map(|(channel, id)| format!("{channel}:{id}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let answer = retrying(|| {
+            let mut request = self
+                .agent
+                .get(self.url(&format!("/sessions/{session}/unread")));
+            if let Some(hold) = hold {
+                request = request
+                    .query("hold", hold.to_string())
+                    .query("known", &known);
+            }
+            request.config().timeout_global(Some(within)).build().call()
+        });
+        let response = match answer {
+            Ok(response) => response,
+            Err(err @ ureq::Error::BadUri(_)) => return Err(self.unreachable(&err)),
+            Err(_) => return Ok(SessionAnswer::Later),
+        };
+        // A proxy in front of a server that is restarting answers for it.
+        if response.status().is_server_error() {
+            return Ok(SessionAnswer::Later);
+        }
+        let list: SessionUnreadList = read_json(self.check(response)?, "session")?;
+        Ok(SessionAnswer::Channels(list.channels))
     }
 
     /// Moves a participant's read cursor, and returns the participant as it

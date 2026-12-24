@@ -118,6 +118,10 @@ _Avoid_: poll, subscribe, listen, watch
 Bringing an idle participant back to a channel to read. Waiting is what a participant does; waking is what is done to it.
 _Avoid_: notify, ping, interrupt, trigger
 
+**Notice**:
+What a harness hook shows an agent when something is unread: the channel, how many, the newest and who wrote it, and the `read` to run. It is not the message, and it moves no read cursor.
+_Avoid_: alert, notification, reminder
+
 **Nudge**:
 A wake delivered by typing a sentence into the participant's terminal.
 _Avoid_: inject, paste

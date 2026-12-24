@@ -1,0 +1,564 @@
+//! Claude Code's settings file, and the hook entries `saneha init --hooks` puts
+//! in it and `saneha init --no-hooks` takes out (ADR-0013).
+//!
+//! The file is the person's. It holds their permissions and other tools'
+//! hooks, so everything this does not understand is a reason to stop and say
+//! so, and everything it does not own is written back as it was found.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{anyhow, Context, Result};
+use serde_json::{json, Map, Value};
+
+use crate::skill::Action;
+
+/// How long Claude Code lets a held wait run, in seconds. It enforces
+/// `timeout` on an `asyncRewake` hook and discards the output of one it
+/// cancels, and the next is started only when another turn ends, so this is
+/// also how long an idle session stays reachable: a day.
+pub const WAIT_TIMEOUT: u64 = 24 * 60 * 60;
+
+/// How long it lets a check run. The check bounds itself well under this;
+/// this is for whatever that did not think of.
+const CHECK_TIMEOUT: u64 = 10;
+
+/// The hooks: the event, and the `saneha hook` verb it runs. A tool call that
+/// failed is its own event, and a red test loop is made of them.
+const HOOKS: &[(&str, &str)] = &[
+    ("PostToolUse", "check"),
+    ("PostToolUseFailure", "check"),
+    ("Stop", "wait"),
+];
+
+/// What happened to the settings file.
+#[derive(Debug, serde::Serialize)]
+pub struct Installed {
+    pub path: PathBuf,
+    pub action: Action,
+    /// The binary the hooks run. Absent when they were taken out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+}
+
+/// Where Claude Code keeps its user settings: under `CLAUDE_CONFIG_DIR` when
+/// that is set, as Claude Code itself reads it, else `~/.claude`.
+pub fn path(home: &Path) -> PathBuf {
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".claude"))
+        .join("settings.json")
+}
+
+/// Whether a binary sits in a Cargo build directory, where the next build of
+/// any branch replaces it.
+pub fn is_a_build(binary: &Path) -> bool {
+    binary.components().any(|part| part.as_os_str() == "target")
+}
+
+/// Puts the hooks into the settings file at `path`, running `command`.
+///
+/// Refuses, writing nothing, when Claude Code has no directory here or the
+/// file is not one this can add to without guessing.
+pub fn install(path: &Path, command: &str, dry_run: bool) -> Result<Installed> {
+    let shown = path.display();
+    if !path.parent().is_some_and(Path::is_dir) {
+        return Err(anyhow!(
+            "there is no Claude Code directory to hold {shown}, so no hooks were installed"
+        ));
+    }
+    let before = read(path)?;
+    let mut settings = before.clone().unwrap_or_else(|| json!({}));
+    let changed =
+        merge(&mut settings, command).with_context(|| format!("{shown} was left alone"))?;
+
+    let action = match (changed, &before) {
+        (false, _) => Action::UpToDate,
+        (true, None) => Action::Installed,
+        (true, Some(_)) => Action::Updated,
+    };
+    if changed && !dry_run {
+        save(path, &settings)?;
+    }
+    Ok(Installed {
+        path: path.to_path_buf(),
+        action,
+        command: Some(command.to_string()),
+    })
+}
+
+/// Takes saneha's hooks out of the settings file at `path`, and nothing else.
+///
+/// A file with none of them, or no file, is already as asked. One this cannot
+/// read is refused under the same rules as [`install`], because "removed" said
+/// of a file that still runs the hooks would be worse than a refusal.
+pub fn remove(path: &Path, dry_run: bool) -> Result<Installed> {
+    let shown = path.display();
+    let mut settings = read(path)?.unwrap_or_else(|| json!({}));
+    let changed = strip(&mut settings).with_context(|| format!("{shown} was left alone"))?;
+    if changed && !dry_run {
+        save(path, &settings)?;
+    }
+    Ok(Installed {
+        path: path.to_path_buf(),
+        action: if changed {
+            Action::Removed
+        } else {
+            Action::UpToDate
+        },
+        command: None,
+    })
+}
+
+/// What the file holds, or `None` when there is no file. An empty one holds an
+/// empty object, since there is nothing in it to lose.
+fn read(path: &Path) -> Result<Option<Value>> {
+    let shown = path.display();
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(anyhow::Error::new(err).context(format!("could not read {shown}"))),
+    };
+    if raw.trim().is_empty() {
+        return Ok(Some(json!({})));
+    }
+    serde_json::from_str(&raw)
+        .map(Some)
+        .with_context(|| format!("{shown} is not valid JSON, so it was left alone"))
+}
+
+fn save(path: &Path, settings: &Value) -> Result<()> {
+    write(
+        path,
+        &format!("{}\n", serde_json::to_string_pretty(settings)?),
+    )
+    .with_context(|| format!("could not write {}", path.display()))
+}
+
+/// Removes every handler that is saneha's, whatever event it is under, and
+/// answers whether there was one. A group or a list this empties goes too, so
+/// that an install and a removal leave what was there before; one that was
+/// already empty, or a group that says anything besides its handlers, stays.
+fn strip(settings: &mut Value) -> Result<bool> {
+    let settings = settings
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("it does not hold a JSON object"))?;
+    let Some(hooks) = settings.get_mut("hooks") else {
+        return Ok(false);
+    };
+    let hooks = hooks
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("its \"hooks\" is not an object"))?;
+
+    let ours = |handler: &Value| {
+        ["check", "wait"]
+            .iter()
+            .any(|verb| recognised(handler, verb).is_some())
+    };
+    let mut changed = false;
+    let mut emptied = Vec::new();
+    for (event, groups) in hooks.iter_mut() {
+        let groups = groups
+            .as_array_mut()
+            .ok_or_else(|| anyhow!("its \"hooks\" has a {event} that is not a list"))?;
+        let before = groups.len();
+        groups.retain_mut(|group| {
+            let alone = group.as_object().is_some_and(|group| group.len() == 1);
+            let Some(handlers) = group.get_mut("hooks").and_then(Value::as_array_mut) else {
+                return true;
+            };
+            let had = handlers.len();
+            handlers.retain(|handler| !ours(handler));
+            let took = handlers.len() < had;
+            changed |= took;
+            !(took && alone && handlers.is_empty())
+        });
+        if groups.is_empty() && before > 0 {
+            emptied.push(event.clone());
+        }
+    }
+    for event in &emptied {
+        hooks.shift_remove(event);
+    }
+    if hooks.is_empty() && !emptied.is_empty() {
+        settings.shift_remove("hooks");
+    }
+    Ok(changed)
+}
+
+/// Adds what is missing, and answers whether anything was.
+fn merge(settings: &mut Value, command: &str) -> Result<bool> {
+    let before = settings.clone();
+    let hooks = settings
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("it does not hold a JSON object"))?
+        .entry("hooks")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("its \"hooks\" is not an object"))?;
+
+    for (event, verb) in HOOKS {
+        let groups = hooks
+            .entry(*event)
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .ok_or_else(|| anyhow!("its \"hooks\" has a {event} that is not a list"))?;
+        let ours = groups
+            .iter_mut()
+            .filter_map(|group| group.get_mut("hooks")?.as_array_mut())
+            .flatten()
+            .find_map(|handler| Some((recognised(handler, verb)?, handler)));
+        match ours {
+            // Written by hand as one shell string, and doing the job already.
+            Some((Form::ByHand, _)) => {}
+            // Ours, from a binary that may since have moved or from before the
+            // guard. A timeout that is there is kept, being the one number a
+            // person might have tuned.
+            Some((Form::Written, handler)) => {
+                for (key, value) in handler_for(verb, command) {
+                    if key != "timeout" || handler.get("timeout").is_none() {
+                        handler[&key] = value;
+                    }
+                }
+            }
+            None => groups.push(json!({"hooks": [handler_for(verb, command)]})),
+        }
+    }
+    Ok(*settings != before)
+}
+
+/// The entry for one verb.
+///
+/// It goes through a shell for one reason: a binary without this verb, which is
+/// any older one, exits 2 on it, and 2 is the code that wakes. So the binary is
+/// asked first whether it has the verb, and one that has not, or is not there,
+/// is exit 0 and silence. The shell ends in `exec`, so the harness itself is
+/// the parent, which is how a held wait knows when to end; and the path is an
+/// argument rather than part of the script, so it needs no quoting.
+fn handler_for(verb: &str, binary: &str) -> Map<String, Value> {
+    let mut handler = Map::new();
+    handler.insert("type".to_string(), json!("command"));
+    handler.insert("command".to_string(), json!("/bin/sh"));
+    handler.insert("args".to_string(), json!(["-c", guarded(verb), binary]));
+    if verb == "wait" {
+        handler.insert("asyncRewake".to_string(), json!(true));
+        handler.insert("timeout".to_string(), json!(WAIT_TIMEOUT));
+    } else {
+        handler.insert("timeout".to_string(), json!(CHECK_TIMEOUT));
+    }
+    handler
+}
+
+fn guarded(verb: &str) -> String {
+    format!(
+        "\"$0\" hook {verb} --help </dev/null >/dev/null 2>&1 || exit 0; exec \"$0\" hook {verb}"
+    )
+}
+
+enum Form {
+    /// One `init --hooks` wrote, now or before the guard.
+    Written,
+    /// One a person wrote, as a shell string.
+    ByHand,
+}
+
+/// Whether a handler runs `saneha hook <verb>` and nothing else, and who wrote
+/// it. A shell string that does more than that is somebody's own script: it is
+/// not this module's to edit or to remove.
+fn recognised(handler: &Value, verb: &str) -> Option<Form> {
+    let is_saneha =
+        |path: &str| Path::new(path).file_stem().and_then(|stem| stem.to_str()) == Some("saneha");
+    let command = handler.get("command")?.as_str()?;
+    if let Some(args) = handler.get("args") {
+        let args: Vec<&str> = args
+            .as_array()?
+            .iter()
+            .map(Value::as_str)
+            .collect::<Option<_>>()?;
+        let ours = match args.as_slice() {
+            ["hook", given] => is_saneha(command) && *given == verb,
+            // By how the script ends, so a guard reworded later is still ours.
+            ["-c", script, binary] => {
+                is_saneha(binary) && script.ends_with(&format!("exec \"$0\" hook {verb}"))
+            }
+            _ => false,
+        };
+        return ours.then_some(Form::Written);
+    }
+    let bare = command.replace(['"', '\''], "");
+    let alone = !bare.contains([';', '|', '&', '\n']);
+    (alone && bare.trim().ends_with(&format!("saneha hook {verb}"))).then_some(Form::ByHand)
+}
+
+/// Writes beside the file and renames onto it, so a crash leaves the old
+/// settings or the new ones. A link is followed first — a settings file kept
+/// in a dotfiles repository stays there — and the mode is carried over.
+fn write(path: &Path, body: &str) -> std::io::Result<()> {
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut temporary = path.as_os_str().to_os_string();
+    temporary.push(".saneha.tmp");
+    let temporary = PathBuf::from(temporary);
+    let written = std::fs::write(&temporary, body)
+        .and_then(|()| match std::fs::metadata(&path) {
+            Ok(there) => std::fs::set_permissions(&temporary, there.permissions()),
+            Err(_) => Ok(()),
+        })
+        .and_then(|()| std::fs::rename(&temporary, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BINARY: &str = "/opt/bin/saneha";
+
+    fn directory() -> (tempfile::TempDir, PathBuf) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("settings.json");
+        (directory, path)
+    }
+
+    fn read(path: &Path) -> Value {
+        super::read(path).expect("JSON").expect("the settings")
+    }
+
+    #[test]
+    fn a_fresh_install_writes_them_and_a_second_changes_nothing() {
+        let (_directory, path) = directory();
+        let first = install(&path, BINARY, false).expect("install");
+        assert_eq!(first.action, Action::Installed);
+        let script = |verb: &str| {
+            format!(
+                "\"$0\" hook {verb} --help </dev/null >/dev/null 2>&1 || exit 0; \
+                 exec \"$0\" hook {verb}"
+            )
+        };
+        let check = json!([{"hooks": [{
+            "type": "command", "command": "/bin/sh", "args": ["-c", script("check"), BINARY],
+            "timeout": 10
+        }]}]);
+        assert_eq!(
+            read(&path),
+            json!({"hooks": {
+                "PostToolUse": check,
+                "PostToolUseFailure": check,
+                "Stop": [{"hooks": [{
+                    "type": "command", "command": "/bin/sh",
+                    "args": ["-c", script("wait"), BINARY],
+                    "asyncRewake": true, "timeout": 86400
+                }]}]
+            }})
+        );
+
+        let bytes = std::fs::read(&path).expect("the settings");
+        let second = install(&path, BINARY, false).expect("install again");
+        assert_eq!(second.action, Action::UpToDate);
+        assert_eq!(std::fs::read(&path).expect("the settings"), bytes);
+    }
+
+    #[test]
+    fn what_was_there_stays_where_it_was() {
+        let (_directory, path) = directory();
+        let theirs = r#"{
+  "zebra": 1,
+  "permissions": {"allow": ["Bash(ls *)"]},
+  "hooks": {
+    "Stop": [{"hooks": [{"type": "command", "command": "say done"}]}],
+    "PreToolUse": [{"matcher": "Bash", "hooks": []}]
+  },
+  "alpha": 2
+}"#;
+        std::fs::write(&path, theirs).expect("seed");
+        install(&path, BINARY, false).expect("install");
+
+        let after = read(&path);
+        let before: Value = serde_json::from_str(theirs).expect("JSON");
+        assert_eq!(after["hooks"]["Stop"][0], before["hooks"]["Stop"][0]);
+        assert_eq!(after["hooks"]["Stop"].as_array().map(Vec::len), Some(2));
+        assert_eq!(after["hooks"]["PreToolUse"], before["hooks"]["PreToolUse"]);
+        assert_eq!(after["permissions"], before["permissions"]);
+        // In the order it was written, or the person's next diff is noise.
+        let keys: Vec<&String> = after.as_object().expect("object").keys().collect();
+        assert_eq!(keys, ["zebra", "permissions", "hooks", "alpha"]);
+    }
+
+    #[test]
+    fn a_binary_that_moved_is_followed_and_a_tuned_timeout_is_kept() {
+        let (_directory, path) = directory();
+        install(&path, "/old/saneha", false).expect("install");
+        let mut settings = read(&path);
+        settings["hooks"]["Stop"][0]["hooks"][0]["timeout"] = json!(7200);
+        std::fs::write(&path, settings.to_string()).expect("tune");
+
+        let again = install(&path, BINARY, false).expect("install again");
+        assert_eq!(again.action, Action::Updated);
+        let after = read(&path);
+        let stop = &after["hooks"]["Stop"];
+        assert_eq!(stop.as_array().map(Vec::len), Some(1));
+        assert_eq!(stop[0]["hooks"][0]["args"][2], BINARY);
+        assert_eq!(stop[0]["hooks"][0]["timeout"], 7200);
+    }
+
+    /// What the first version of `init --hooks` wrote: the binary run directly,
+    /// two events, and nothing between an older binary and exit 2.
+    fn unguarded() -> Value {
+        json!({"hooks": {
+            "PostToolUse": [{"hooks": [{
+                "type": "command", "command": BINARY, "args": ["hook", "check"], "timeout": 10
+            }]}],
+            "Stop": [{"hooks": [{
+                "type": "command", "command": BINARY, "args": ["hook", "wait"],
+                "asyncRewake": true, "timeout": 86400
+            }]}]
+        }})
+    }
+
+    #[test]
+    fn an_entry_from_before_the_guard_becomes_the_one_a_fresh_install_writes() {
+        let (_directory, path) = directory();
+        std::fs::write(&path, unguarded().to_string()).expect("seed");
+        assert_eq!(
+            install(&path, BINARY, false).expect("install").action,
+            Action::Updated
+        );
+        let (_fresh_directory, fresh) = directory();
+        install(&fresh, BINARY, false).expect("install");
+        assert_eq!(read(&path), read(&fresh));
+    }
+
+    #[test]
+    fn a_removal_takes_every_shape_of_ours_and_leaves_the_rest() {
+        // Installed into somebody's file and taken out again, it is their file.
+        let (_directory, path) = directory();
+        let theirs = json!({
+            "zebra": 1,
+            "hooks": {
+                "Stop": [{"hooks": [{"type": "command", "command": "say done"}]}],
+                "PreToolUse": [],
+                "PostToolUse": [{"matcher": "Bash", "hooks": []}]
+            },
+            "alpha": 2
+        });
+        std::fs::write(&path, theirs.to_string()).expect("seed");
+        install(&path, BINARY, false).expect("install");
+        let dry = remove(&path, true).expect("dry run");
+        assert_eq!(dry.action, Action::Removed);
+        assert!(read(&path)["hooks"]["PostToolUseFailure"].is_array());
+        let gone = remove(&path, false).expect("remove");
+        assert_eq!(gone.action, Action::Removed);
+        assert_eq!(
+            serde_json::to_string(&read(&path)).expect("JSON"),
+            theirs.to_string()
+        );
+        let bytes = std::fs::read(&path).expect("the settings");
+        assert_eq!(
+            remove(&path, false).expect("again").action,
+            Action::UpToDate
+        );
+        assert_eq!(std::fs::read(&path).expect("the settings"), bytes);
+
+        // The first version's entries, and one written by hand.
+        std::fs::write(&path, unguarded().to_string()).expect("seed");
+        remove(&path, false).expect("remove");
+        assert_eq!(read(&path), json!({}));
+        let by_hand = json!({"hooks": {"PostToolBatch": [{"hooks": [
+            {"type": "command", "command": "SANEHA_URL=http://x saneha hook check"},
+            {"type": "command", "command": "tidy up; saneha hook check"}
+        ]}]}});
+        std::fs::write(&path, by_hand.to_string()).expect("seed");
+        remove(&path, false).expect("remove");
+        let kept = &read(&path)["hooks"]["PostToolBatch"][0]["hooks"];
+        assert_eq!(kept.as_array().map(Vec::len), Some(1));
+        assert_eq!(kept[0]["command"], "tidy up; saneha hook check");
+    }
+
+    #[test]
+    fn removing_from_a_file_that_is_not_there_makes_none() {
+        let (_directory, path) = directory();
+        assert_eq!(
+            remove(&path, false).expect("remove").action,
+            Action::UpToDate
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_cargo_build_is_told_from_an_installed_binary() {
+        assert!(is_a_build(Path::new("/r/saneha/target/debug/saneha")));
+        assert!(is_a_build(Path::new("/r/target/x86_64/release/saneha")));
+        assert!(!is_a_build(Path::new("/home/me/.cargo/bin/saneha")));
+    }
+
+    #[test]
+    fn a_hook_written_by_hand_is_not_doubled() {
+        let (_directory, path) = directory();
+        let theirs = json!({"hooks": {
+            "PostToolUse": [{"hooks": [
+                {"type": "command", "command": "SANEHA_URL=http://x \"/a b/saneha\" hook check"}
+            ]}],
+            "PostToolUseFailure": [{"hooks": [
+                {"type": "command", "command": "saneha hook check"}
+            ]}],
+            "Stop": [{"hooks": [
+                {"type": "command", "command": "saneha hook wait", "asyncRewake": true}
+            ]}]
+        }});
+        std::fs::write(&path, theirs.to_string()).expect("seed");
+        let answer = install(&path, BINARY, false).expect("install");
+        assert_eq!(answer.action, Action::UpToDate);
+        assert_eq!(read(&path), theirs);
+    }
+
+    #[test]
+    fn a_file_this_cannot_add_to_is_refused_and_left_as_it_was() {
+        for (theirs, because) in [
+            ("{\"hooks\": ", "not valid JSON"),
+            ("// mine\n{}", "not valid JSON"),
+            ("[]", "does not hold a JSON object"),
+            ("{\"hooks\": []}", "\"hooks\" is not an object"),
+            ("{\"hooks\": {\"Stop\": {}}}", "Stop that is not a list"),
+        ] {
+            let (_directory, path) = directory();
+            std::fs::write(&path, theirs).expect("seed");
+            for refused in [install(&path, BINARY, false), remove(&path, false)] {
+                let said = format!("{:#}", refused.expect_err("a refusal"));
+                assert!(said.contains(because), "{theirs}: {said}");
+            }
+            assert_eq!(std::fs::read_to_string(&path).expect("the file"), theirs);
+        }
+    }
+
+    #[test]
+    fn a_dry_run_writes_nothing_and_a_missing_directory_is_not_made() {
+        let (directory, path) = directory();
+        let answer = install(&path, BINARY, true).expect("dry run");
+        assert_eq!(answer.action, Action::Installed);
+        assert!(!path.exists());
+
+        let nowhere = directory.path().join("absent").join("settings.json");
+        assert!(install(&nowhere, BINARY, false).is_err());
+        assert!(!directory.path().join("absent").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_written_through_and_the_mode_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (directory, path) = directory();
+        let real = directory.path().join("dotfiles.json");
+        std::fs::write(&real, "{}").expect("seed");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        std::os::unix::fs::symlink(&real, &path).expect("link");
+
+        install(&path, BINARY, false).expect("install");
+        assert!(std::fs::symlink_metadata(&path).expect("link").is_symlink());
+        assert!(read(&real)["hooks"]["Stop"].is_array());
+        let mode = std::fs::metadata(&real).expect("real").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}

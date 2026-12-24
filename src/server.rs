@@ -5,7 +5,7 @@
 //! reading it rather than hidden.
 
 use std::collections::HashMap;
-use std::future::IntoFuture;
+use std::future::{Future, IntoFuture};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -27,8 +27,9 @@ use crate::api::{
     ApiError, Attachment, Channel, ChannelDetail, ChannelList, ChannelQuery, ChannelState,
     CloseRequest, Closed, CursorUpdate, DeleteQuery, Deleted, JoinRequest, Joined, Left, Message,
     MessageList, MessageQuery, NewChannel, NewMessage, Participant, ParticipantList,
-    PurposeRequest, WaitQuery, Waited, DEFAULT_CONTENT_TYPE, DEFAULT_MESSAGE_LIMIT,
-    FILENAME_HEADER, MAX_ATTACHMENT, MAX_BODY, MAX_HOLD,
+    PurposeRequest, SessionQuery, SessionUnread, SessionUnreadList, WaitQuery, Waited,
+    DEFAULT_CONTENT_TYPE, DEFAULT_MESSAGE_LIMIT, FILENAME_HEADER, MAX_ATTACHMENT, MAX_BODY,
+    MAX_HOLD,
 };
 use crate::store::{PendingAttachment, Store, StoreError, UNBOUND_ATTACHMENT_TTL};
 
@@ -166,11 +167,17 @@ impl Waiters {
     /// return path would miss exactly that.
     fn hold(&self, channel: &str) -> Held<'_> {
         let notify = self.on(channel);
-        self.held.fetch_add(1, Ordering::Relaxed);
         Held {
-            waiters: self,
+            _counted: self.count(),
             notify,
         }
+    }
+
+    /// Counts one request as held, whatever it is held on, until the guard is
+    /// dropped.
+    fn count(&self) -> Counted<'_> {
+        self.held.fetch_add(1, Ordering::Relaxed);
+        Counted { waiters: self }
     }
 
     /// How many waits are being held open. It is a number for a person and for
@@ -212,12 +219,17 @@ impl Waiters {
 
 /// One held wait, counted for as long as it is held.
 struct Held<'a> {
-    waiters: &'a Waiters,
+    _counted: Counted<'a>,
     /// The notifier for the channel this wait is on.
     notify: Arc<Notify>,
 }
 
-impl Drop for Held<'_> {
+/// One held request in `held_waits`, for as long as this lives.
+struct Counted<'a> {
+    waiters: &'a Waiters,
+}
+
+impl Drop for Counted<'_> {
     fn drop(&mut self) {
         self.waiters.held.fetch_sub(1, Ordering::Relaxed);
     }
@@ -282,6 +294,10 @@ fn routes() -> Router<Arc<Serving>> {
             "/channels/{channel}/participants/{identity}/wait",
             get(wait),
         )
+        // The same question asked by a harness session rather than by a
+        // participant, across every channel it is present in, so that a hook
+        // makes one request and not one per channel (ADR-0013).
+        .route("/sessions/{session}/unread", get(session_unread))
         .route(
             "/channels/{channel}/messages",
             post(send_message).get(list_messages),
@@ -1124,6 +1140,121 @@ fn look(
     ))
 }
 
+/// What a harness session has not read, across every open channel it is
+/// present in, and with `hold` an answer the server will wait to give.
+///
+/// A held request ends when some channel's newest unread message is not the
+/// one `known` names, when the session is present nowhere, or when the hold
+/// elapses. It answers `200` with the whole list each time, because the caller
+/// needs to know what has been read since as much as what has arrived; `503`
+/// is still the server stopping.
+///
+/// The order inside the loop is the wait route's, over several notifiers: every
+/// `Notified` is made before the look, so nothing written in between is slept
+/// through. A look that finds the channels are not the ones being listened to
+/// goes round again before it sleeps. A join in a channel nobody here was
+/// listening to does not wake this, so it is found when the caller asks again.
+async fn session_unread(
+    State(serving): State<Arc<Serving>>,
+    Path(session): Path<String>,
+    ApiQuery(query): ApiQuery<SessionQuery>,
+) -> Result<Response, Failure> {
+    let known = known_of(query.known.as_deref().unwrap_or_default())?;
+    let answer = |channels| Json(SessionUnreadList { channels }).into_response();
+    let ends = |channels: &[SessionUnread]| {
+        channels.is_empty()
+            || channels.iter().any(|channel| {
+                channel.newest.is_some() && channel.newest != known.get(&channel.channel).copied()
+            })
+    };
+
+    let mut stopping = serving.stopping();
+    if *stopping.borrow_and_update() {
+        return Err(Failure::stopping());
+    }
+    let mut channels = serving.store.session_unread(&session)?;
+    let Some(hold) = hold_of(query.hold) else {
+        return Ok(answer(channels));
+    };
+    if ends(&channels) {
+        return Ok(answer(channels));
+    }
+
+    let deadline = tokio::time::Instant::now() + hold;
+    let _counted = serving.waiters.count();
+    loop {
+        let listening: Vec<(String, Arc<Notify>)> = channels
+            .iter()
+            .map(|channel| {
+                (
+                    channel.channel.clone(),
+                    serving.waiters.on(&channel.channel),
+                )
+            })
+            .collect();
+        let mut woken: Vec<_> = listening
+            .iter()
+            .map(|(_, notify)| Box::pin(notify.notified()))
+            .collect();
+
+        if *stopping.borrow_and_update() {
+            return Err(Failure::stopping());
+        }
+        channels = serving.store.session_unread(&session)?;
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if ends(&channels) || left.is_zero() {
+            return Ok(answer(channels));
+        }
+        if !channels
+            .iter()
+            .map(|channel| &channel.channel)
+            .eq(listening.iter().map(|(name, _)| name))
+        {
+            continue;
+        }
+
+        let any = std::future::poll_fn(|context| {
+            if woken
+                .iter_mut()
+                .any(|one| one.as_mut().poll(context).is_ready())
+            {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        });
+        tokio::select! {
+            () = any => {}
+            () = tokio::time::sleep(left) => {}
+            _ = stopping.changed() => return Err(Failure::stopping()),
+        }
+        // What woke this may have been a delete, which forgets the channel's
+        // notifier. Going round with the old list would make it again, for a
+        // name nothing will ever forget a second time.
+        channels = serving.store.session_unread(&session)?;
+    }
+}
+
+/// `brisk-otter:156,calm-heron:3` as a map. One that cannot be read is refused
+/// rather than ignored: ignoring it would answer every held request at once,
+/// and the caller would ask again as fast as it could.
+fn known_of(raw: &str) -> Result<HashMap<String, i64>, Failure> {
+    raw.split(',')
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            entry
+                .rsplit_once(':')
+                .and_then(|(channel, id)| Some((channel.to_string(), id.parse().ok()?)))
+                .ok_or_else(|| {
+                    Failure::unreadable(
+                        StatusCode::BAD_REQUEST,
+                        format!("known is <channel>:<id>, comma-separated, not {entry:?}"),
+                    )
+                })
+        })
+        .collect()
+}
+
 /// A page of a transcript, and with `hold` a page the server will wait for.
 ///
 /// This moves nothing, so a caller that wants its read cursor advanced asks
@@ -1375,6 +1506,65 @@ impl From<StoreError> for Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn join_as(store: &Store, channel: &str, name: &str, session: Option<&str>) {
+        let request = serde_json::from_value(serde_json::json!({
+            "name": name, "host": "here", "harness": "claude", "session_id": session,
+            "same_host_session_live": false,
+        }))
+        .expect("a join request");
+        store.join(channel, &request).expect("join");
+    }
+
+    /// A session held on two channels, one of them deleted under it: the hold
+    /// goes on for the other, and the deleted one's notifier stays forgotten.
+    #[tokio::test]
+    async fn a_delete_under_a_held_session_leaves_no_notifier_behind() {
+        let store = Store::open_in_memory().expect("open");
+        for channel in ["brisk-otter", "calm-heron"] {
+            store.create_channel(Some(channel), None).expect("create");
+            join_as(&store, channel, "lead", None);
+            join_as(&store, channel, "beta", Some("a-session"));
+        }
+        let serving = Arc::new(Serving::new(Arc::new(store), Options::default()));
+        let held = tokio::spawn(session_unread(
+            State(Arc::clone(&serving)),
+            Path("a-session".to_string()),
+            ApiQuery(SessionQuery {
+                hold: Some(30),
+                known: None,
+            }),
+        ));
+        let settle = || tokio::time::sleep(Duration::from_millis(100));
+        settle().await;
+        assert_eq!(serving.waiters.channels().len(), 2);
+
+        let _ = delete_channel(
+            State(Arc::clone(&serving)),
+            Path("brisk-otter".to_string()),
+            ApiQuery(DeleteQuery { confirm: true }),
+        )
+        .await
+        .unwrap_or_else(|failure| panic!("delete: {}", failure.message));
+        settle().await;
+        assert!(!held.is_finished(), "the other channel is still held on");
+        assert_eq!(
+            serving.waiters.channels().keys().collect::<Vec<_>>(),
+            ["calm-heron"]
+        );
+
+        serving
+            .store
+            .send("calm-heron", "lead@here", "hello", &[], &[], None)
+            .expect("send");
+        serving.waiters.wake("calm-heron");
+        let answer = tokio::time::timeout(Duration::from_secs(5), held)
+            .await
+            .expect("woken")
+            .expect("the handler");
+        assert!(answer.is_ok());
+        assert_eq!(serving.waiters.held(), 0);
+    }
 
     /// What a transcript poll is allowed to ask for. The cap is the server's
     /// and not the caller's, and asking for none of it is not the same request

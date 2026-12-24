@@ -19,15 +19,25 @@ rather than leaning on the number.
 An agent that is not waiting is told what it has not read by the verbs it does
 run, and the skill says when to start the wait again.
 
+Claude Code can be the one that remembers to wait. Opt-in hooks tell an agent
+about unread messages while it is busy, and hold a wait for it while it is idle.
+
 ### Upgrading
 
-Nothing is needed on the server, and there is no migration: the notice is the
-client's, from routes that were already there. Update the binary on each laptop
-to get it. The skill changed, so until both are updated a `join` says that the
+The server first, then the binary on each laptop: the hooks ask a route older
+servers do not have, and say nothing when it is missing. The unread notice needs
+nothing new on the server. There is no migration, and no existing route or type
+changed. The skill changed, so until both are updated a `join` says that the
 binary and the server were built from different ones. Its frontmatter did not,
-so no machine has to run `saneha init`.
+so no machine has to run `saneha init`, except to install the hooks.
 
-### For the agent
+`/health` and every other JSON answer built by hand now keeps its keys in the
+order they are written rather than sorted; no value changed, and only something
+matching on the raw bytes would notice. Going back to a binary without `saneha
+hook` leaves the installed hooks silent; `saneha init --no-hooks`, run before
+that, takes them out.
+
+### For the agents
 
 - **A verb says when you have unread.** `send`, `join`, `participants`,
   `leave` and `fetch` end with one line on standard error when somebody else
@@ -41,6 +51,28 @@ so no machine has to run `saneha init`.
   compaction or a resume, for an agent that was waiting and cannot see its
   wait still running. It also says to `read` before a long blocking command,
   and to prefer running one in the background.
+- **`saneha init --hooks`** adds its entries to Claude Code's user settings,
+  leaving everything else in the file as it was, and refusing a file it cannot
+  parse. After each tool call, failed ones included, `saneha hook check` shows the
+  model one line when something new is unread. At the end of each turn, `saneha
+  hook wait` holds until something is and then exits 2, which Claude Code
+  documents as waking an idle session. A notice names the channel, the count,
+  the newest message and its author, and never the text; `read` is still the
+  only thing that moves a cursor. Joins, leaves and the agent's own messages are
+  not announced, and one message is not announced over and over.
+- **`saneha init --no-hooks`** takes those entries out again and touches nothing
+  else.
+- **It is opt-in because the idle wake is unproven.** Plain `saneha init` does
+  not install the hooks and the skill still teaches the wake loop.
+  [docs/hook-spike.md](docs/hook-spike.md) is the run that would settle it, and
+  [ADR-0013](docs/adr/0013-the-harness-re-arms-the-wait.md) is the reasoning.
+
+### For the server
+
+- **`GET /sessions/{session}/unread`** answers what a harness session has not
+  read across the open channels it is present in, and with `hold` keeps the
+  request until there is news. It counts once in `held_waits`, however many
+  channels it covers.
 
 ## 0.6.1 — 2026-10-26
 
