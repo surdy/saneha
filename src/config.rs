@@ -127,6 +127,9 @@ pub fn allow_hooks(path: &Path, allowed: bool) -> Result<()> {
 /// gives: a truncate interrupted halfway leaves a file that parses as nothing
 /// and points every later command at no server at all.
 fn change(path: &Path, with: impl FnOnce(&mut Config)) -> Result<()> {
+    // A file kept in a dotfiles repository stays there.
+    let followed = std::fs::canonicalize(path);
+    let path = followed.as_deref().unwrap_or(path);
     let mut config = read(path)?;
     with(&mut config);
 

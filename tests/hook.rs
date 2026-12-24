@@ -567,6 +567,14 @@ fn wait_rides_out_a_server_that_is_away_only_for_a_session_it_promised() {
     away().finish().silent();
     assert!(waiting.running());
     waiting.finish().silent();
+
+    // Nor does an answer that is not this server's end it.
+    let mut command = server.command(&["hook", "wait", "--timeout", "3"]);
+    command.env("SANEHA_URL", format!("{}/elsewhere", server.url));
+    let mut waiting = Hook::start(command, &input("Stop", SESSION).to_string());
+    std::thread::sleep(SETTLE);
+    assert!(waiting.running(), "a 404 is ridden out too");
+    waiting.finish().silent();
 }
 
 #[test]
@@ -618,10 +626,8 @@ fn init_installs_the_hooks_once_and_takes_them_out() {
     assert!(said.contains("hooks installed"), "{said}");
     let written = std::fs::read_to_string(&settings).expect("the settings");
     let parsed: serde_json::Value = serde_json::from_str(&written).expect("JSON");
-    assert_eq!(
-        parsed["hooks"]["Stop"][0]["hooks"][0]["args"][2],
-        env!("CARGO_BIN_EXE_saneha")
-    );
+    let stop = parsed["hooks"]["Stop"][0]["hooks"][0]["command"].as_str();
+    assert!(stop.is_some_and(|line| line.contains(env!("CARGO_BIN_EXE_saneha"))));
 
     let said = support::stdout_of("again", &server.run(&["init", "--hooks"]));
     assert!(said.contains("hooks up to date"), "{said}");
@@ -657,14 +663,19 @@ fn installed(server: &TestServer, event: &str, binary: &str) -> Command {
     let settings = std::fs::read(server.home().join(".claude/settings.json")).expect("settings");
     let settings: serde_json::Value = serde_json::from_slice(&settings).expect("JSON");
     let handler = &settings["hooks"][event][0]["hooks"][0];
-    let args = handler["args"].as_array().expect("args");
+    assert!(
+        handler.get("args").is_none(),
+        "an old Claude Code ignores it"
+    );
+    let line = handler["command"].as_str().expect("command");
+    let named = format!("'{}'", env!("CARGO_BIN_EXE_saneha"));
+    assert!(line.ends_with(&named), "{line}");
 
     // `server.command` for its environment, and none of its program.
-    let mut command = Command::new(handler["command"].as_str().expect("command"));
-    for arg in &args[..args.len() - 1] {
-        command.arg(arg.as_str().expect("an argument"));
-    }
-    command.arg(binary);
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg("-c")
+        .arg(line.replace(&named, &format!("'{binary}'")));
     for (key, value) in server.command(&[]).get_envs() {
         match value {
             Some(value) => command.env(key, value),

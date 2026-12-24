@@ -243,8 +243,8 @@ fn look_once(harness: Harness) -> Option<(String, String)> {
 /// says so, and not `init` or `join`, because one that is speaking is one that
 /// runs in this session, and a line in a settings file is not.
 const PROMISE: &str = "saneha: its hooks are running in this session, so you will be woken when a \
-                       message for you arrives. Run no `saneha wait`: read, act, reply, and end \
-                       your turn.";
+                       message for you arrives. Run no `saneha wait`, and stop one you \
+                       started: read, act, reply, and end your turn.";
 
 /// `saneha hook wait`: held until something for this session arrives in any of
 /// its channels, then wakes it: under Claude Code by saying so on standard error
@@ -280,12 +280,18 @@ fn held(harness: Harness, timeout: Duration, hold: Option<u64>) -> Option<String
 
     // Before anything is locked or written, so a session in no channel leaves
     // no trace of having been asked about.
-    let look = || remote.session_unread(&fired.session, &[], &[], None, LOOK);
-    let mut first = look();
+    //
     // An agent that was told to run no wait has only this one, so it does not
-    // give up on a server that is away. Any other session may be in no channel.
+    // give up on a server that is away, nor on whatever else answers for it.
+    // Any other session may be in no channel.
+    let promised = files.promised();
+    let look = || match remote.session_unread(&fired.session, &[], &[], None, LOOK) {
+        Err(_) if promised => Ok(SessionAnswer::Later),
+        answer => answer,
+    };
+    let mut first = look();
     let mut only = None;
-    if matches!(first, Ok(SessionAnswer::Later)) && files.promised() {
+    if promised && matches!(first, Ok(SessionAnswer::Later)) {
         only = Some(files.only_waiter()?);
         end_with(harness, started_by);
         let mut pause = Duration::from_millis(250);
@@ -397,11 +403,11 @@ fn held(harness: Harness, timeout: Duration, hold: Option<u64>) -> Option<String
             // A restart, or a laptop between networks. Giving up here would
             // leave the session deaf until its next turn ended, and nobody is
             // kept waiting by this, so it is ridden out until the timeout.
-            Ok(SessionAnswer::Later) => {
+            Err(_) if !promised => return None,
+            Ok(SessionAnswer::Later) | Err(_) => {
                 std::thread::sleep(backoff.min(Duration::from_secs(left)));
                 backoff = (backoff * 2).min(LONGEST_BACKOFF);
             }
-            Err(_) => return None,
         }
     }
 }

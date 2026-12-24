@@ -669,8 +669,12 @@ fn remember_hooks(harness: hook::Harness, wanted: bool, dry_run: bool) -> Result
 fn change_hooks(home: &std::path::Path, args: &InitArgs) -> Result<Option<settings::Installed>> {
     if let Some(harness) = args.no_hooks {
         let path = settings::path(harness, home);
-        let removed = settings::remove(harness, &path, args.dry_run)?;
+        // First, so that a removal that fails is still a refusal.
         remember_hooks(harness, false, args.dry_run)?;
+        let removed = settings::remove(harness, &path, args.dry_run)?;
+        if harness == hook::Harness::Claude && removed.action == skill::Action::Removed {
+            warn("a session that is open now was told to rely on the hooks: start it again");
+        }
         return Ok(Some(removed));
     }
     let harness = args.hooks.unwrap_or(hook::Harness::Claude);
@@ -1847,7 +1851,8 @@ fn say_if_behind(remote: &Remote) {
         .collect();
     if !behind.is_empty() {
         warn(&format!(
-            "the saneha pointer installed for {} is behind this binary; run: saneha init",
+            "the saneha pointer installed for {} is behind this binary; with the person's yes, since it also \
+             adds Claude Code's hooks, run: saneha init",
             behind.join(" and ")
         ));
     }

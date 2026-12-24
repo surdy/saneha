@@ -236,7 +236,7 @@ fn the_skill_says_what_a_harness_needs_to_find_and_follow_it() {
         // nothing here can tell which of binary and server is behind. No
         // re-read after `init`: since ADR-0006 the instructions come from the
         // binary, so a second `saneha skill` returns what the agent holds.
-        "run `saneha init` when it names your",
+        "person before you run `saneha init`",
         "tell the person when it",
     ] {
         assert!(skill.contains(said), "the skill has to say {said:?}");
@@ -263,12 +263,13 @@ fn the_skill_says_what_a_harness_needs_to_find_and_follow_it() {
     // 209 became 211 for Codex: that its hooks may be there, and that a saneha
     // command in its sandbox reaches no server.
     //
-    // 211 became 216 for the hooks doing the waiting under Claude Code. The
+    // 211 became 218 for the hooks doing the waiting under Claude Code. The
     // loop stays for a session without them, so nothing could be taken out.
+    // Two of the lines are for `init`, which now edits the person's settings.
     let lines = skill.lines().count();
     assert!(
-        lines <= 216,
-        "the skill is {lines} lines; keep it within 216"
+        lines <= 218,
+        "the skill is {lines} lines; keep it within 218"
     );
 
     // CONTEXT.md's avoid-list: the machine part of an identity is the host.

@@ -25,10 +25,11 @@ const HARNESS_ENV: &[&str] = &[
     "CODEX_THREAD_ID",
     "CODEX_SESSION_ID",
     "SANEHA_AS",
-    // Where `init --hooks` writes, and where `hook` keeps its record: both are
-    // the throwaway home's, and neither may be the home of whoever runs this.
+    // Where `init` writes, and where `hook` keeps its record: all of them are
+    // the throwaway home's, and none may be the home of whoever runs this.
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
+    "XDG_CONFIG_HOME",
     "XDG_STATE_HOME",
 ];
 
