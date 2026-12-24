@@ -95,7 +95,7 @@ fn the_skill_says_what_a_harness_needs_to_find_and_follow_it() {
         "saneha close",
         "<repo>@<host>",
         // Names say the job, and Claude Code is found by its session
-        // (ADR-0010); every other harness still passes the grant.
+        // (ADR-0010), as Codex is; every other harness still passes the grant.
         "--as <repo>-<role>",
         "a bare `saneha read` is you",
     ] {
@@ -112,7 +112,7 @@ fn the_skill_says_what_a_harness_needs_to_find_and_follow_it() {
         // Shell state does not survive between harness tool calls.
         "does not reach the next",
         // An unrecognised harness needs telling on every verb, not just join.
-        "--harness codex",
+        "--harness copilot",
         // A system message wakes a plain wait and does not want an answer.
         "it needs no reply",
         // Two waits on one channel means two wakes and two replies.
@@ -251,10 +251,13 @@ fn the_skill_says_what_a_harness_needs_to_find_and_follow_it() {
     // compaction or a resume. An agent that did not missed two messages for
     // four hours. Two of its six lines were won back by refilling paragraphs
     // without changing a word of them; the rest is the third raise.
+    //
+    // 209 became 212 for Codex: that its hooks may be there, and that a saneha
+    // command in its sandbox reaches no server.
     let lines = skill.lines().count();
     assert!(
-        lines <= 209,
-        "the skill is {lines} lines; keep it within 209"
+        lines <= 212,
+        "the skill is {lines} lines; keep it within 212"
     );
 
     // CONTEXT.md's avoid-list: the machine part of an identity is the host.

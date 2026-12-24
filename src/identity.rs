@@ -43,25 +43,117 @@ pub struct HarnessMarker {
     /// the harness entirely. Either way the parent answers a different
     /// question from the one a join is asking.
     pub pid_env: Option<&'static str>,
+    /// What this harness's own process is called, for one that publishes no
+    /// pid: it is then looked for among the processes that started this one.
+    pub process: Option<&'static str>,
 }
 
 /// The harnesses this build recognises, tried in order.
 ///
-/// Only Claude Code is here: it is the one whose markers are confirmed. Codex
-/// and Copilot CLI leave something behind too, but not something this project
-/// has verified on a host where they are installed, so guessing at
-/// `CODEX_*`-shaped names would detect the wrong thing rather than nothing.
-/// When either is confirmed it is one more entry, and nothing else changes.
-pub const HARNESSES: &[HarnessMarker] = &[HarnessMarker {
-    id: "claude",
-    env: "CLAUDECODE",
-    session_env: Some("CLAUDE_CODE_SESSION_ID"),
-    pid_env: Some("CLAUDE_PID"),
-}];
+/// Codex's were read out of a running 0.180.0 (docs/codex-findings.md). Its
+/// `CODEX_SESSION_ID` is the session's and not the thread's, so a subagent
+/// carries its parent's, as under Claude Code; a Codex too old to publish it is
+/// recognised and has no session.
+///
+/// Copilot CLI leaves something behind too, but not something this project has
+/// verified, and guessing at a name would detect the wrong thing rather than
+/// nothing. When it is confirmed it is one more entry, and nothing else changes.
+pub const HARNESSES: &[HarnessMarker] = &[
+    HarnessMarker {
+        id: "codex",
+        env: "CODEX_THREAD_ID",
+        session_env: Some("CODEX_SESSION_ID"),
+        pid_env: None,
+        process: Some("codex"),
+    },
+    HarnessMarker {
+        id: "claude",
+        env: "CLAUDECODE",
+        session_env: Some("CLAUDE_CODE_SESSION_ID"),
+        pid_env: Some("CLAUDE_PID"),
+        process: None,
+    },
+];
 
 /// The harness this process is running inside, or `None` if nothing matched.
+///
+/// One harness started from another's shell inherits its markers, and acting as
+/// the outer session would read its messages. So where several match, the
+/// nearest of their processes above this one decides. Where `ps` cannot say,
+/// as in Codex's sandbox, it is the first in the table.
 pub fn detect_harness() -> Option<&'static HarnessMarker> {
-    detect_harness_in(env_value)
+    let first = detect_harness_in(env_value)?;
+    let marked: Vec<_> = HARNESSES
+        .iter()
+        .filter(|harness| env_value(harness.env).is_some())
+        .collect();
+    if marked.len() == 1 {
+        return Some(first);
+    }
+    nearest(&marked, ancestors(), env_value).or(Some(first))
+}
+
+/// Which of `marked` is the first met going up through `ancestors`.
+fn nearest(
+    marked: &[&'static HarnessMarker],
+    mut ancestors: impl Iterator<Item = Process>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<&'static HarnessMarker> {
+    ancestors.find_map(|process| {
+        marked.iter().copied().find(|harness| {
+            let published = harness.pid_env.and_then(&lookup);
+            harness.process.is_some_and(|name| process.is(name))
+                || published.is_some_and(|pid| pid == process.pid.to_string())
+        })
+    })
+}
+
+/// One of the processes above this one.
+pub struct Process {
+    pub pid: u32,
+    /// As `ps` has it: the whole path on macOS, and the bare name on Linux.
+    pub command: String,
+}
+
+impl Process {
+    fn is(&self, name: &str) -> bool {
+        Path::new(&self.command).file_name() == Some(name.as_ref())
+    }
+}
+
+/// How far up [`ancestors`] goes. A harness is a few shells above its command.
+const MOST_ANCESTORS: usize = 16;
+
+/// The processes above this one, nearest first, for as far as `ps` can say.
+fn ancestors() -> impl Iterator<Item = Process> {
+    let mut next = parent_pid();
+    std::iter::from_fn(move || {
+        let pid = next.filter(|pid| *pid > 1)?;
+        let output = Command::new("ps")
+            .args(["-o", "ppid=,comm=", "-p", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let said = String::from_utf8_lossy(&output.stdout);
+        let (parent, command) = said.trim().split_once(char::is_whitespace)?;
+        next = parent.parse().ok();
+        let command = command.trim().to_string();
+        Some(Process { pid, command })
+    })
+    .take(MOST_ANCESTORS)
+}
+
+/// The process that started this one.
+pub fn started_by() -> Option<Process> {
+    ancestors().next()
+}
+
+/// The harness's own process, found by its name, for one that has a name to
+/// find it by.
+pub fn harness_process(harness: &str) -> Option<Process> {
+    let name = harness_marker(harness)?.process?;
+    ancestors().find(|process| process.is(name))
 }
 
 /// The detection itself, over any environment, so it can be tested without
@@ -96,6 +188,12 @@ pub fn session_id_in(harness: &str, lookup: impl Fn(&str) -> Option<String>) -> 
 /// when it publishes its pid, and the process that started this command when
 /// it does not.
 ///
+/// Codex publishes none, so its process is looked for by name. That is its
+/// background server where one is running, which outlives the sessions in it:
+/// a finished session then looks live until that server ends, and the next one
+/// under its name is granted another rather than resuming it. The mistake the
+/// other way is two sessions that are one participant.
+///
 /// The fallback is weak on purpose. It is better than nothing for a harness
 /// this build does not know, and a join under it resumes rather than
 /// multiplying identities when it is wrong.
@@ -110,6 +208,7 @@ pub fn pid_in(harness: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<
         .and_then(&lookup)
         .and_then(|raw| raw.parse::<u32>().ok())
         .filter(|pid| *pid > 0)
+        .or_else(|| Some(harness_process(harness)?.pid))
         .or_else(parent_pid)
 }
 
@@ -379,6 +478,50 @@ mod tests {
         assert_eq!(marker.id, "claude");
         assert_eq!(marker.session_env, Some("CLAUDE_CODE_SESSION_ID"));
         assert_eq!(marker.pid_env, Some("CLAUDE_PID"));
+    }
+
+    #[test]
+    fn codex_is_recognised_by_its_thread_and_found_by_its_session() {
+        let env = environment(&[
+            ("CODEX_THREAD_ID", "a-subagent"),
+            ("CODEX_SESSION_ID", "its-parent"),
+        ]);
+        assert_eq!(detect_harness_in(&env).expect("codex").id, "codex");
+        assert_eq!(session_id_in("codex", &env).as_deref(), Some("its-parent"));
+        // One from before it published a session is Codex, and has none.
+        let old = environment(&[("CODEX_THREAD_ID", "a-thread")]);
+        assert_eq!(detect_harness_in(&old).expect("codex").id, "codex");
+        assert_eq!(session_id_in("codex", &old), None);
+        // `CODEX_HOME` alone is a person's shell with a setting in it.
+        assert!(detect_harness_in(environment(&[("CODEX_HOME", "/x")])).is_none());
+    }
+
+    #[test]
+    fn a_harness_inside_another_is_the_nearer_of_the_two() {
+        let both: Vec<_> = HARNESSES.iter().collect();
+        let env = environment(&[("CLAUDE_PID", "40")]);
+        let above = |processes: &[(u32, &str)]| {
+            let processes: Vec<Process> = processes
+                .iter()
+                .map(|(pid, command)| Process {
+                    pid: *pid,
+                    command: (*command).to_string(),
+                })
+                .collect();
+            nearest(&both, processes.into_iter(), &env).map(|harness| harness.id)
+        };
+        let codex = "/opt/codex/bin/codex";
+        assert_eq!(
+            above(&[(60, "bash"), (50, codex), (40, "claude")]),
+            Some("codex")
+        );
+        assert_eq!(
+            above(&[(60, "bash"), (40, "claude"), (30, codex)]),
+            Some("claude")
+        );
+        // Codex's background server keeps the environment it was started from.
+        assert_eq!(above(&[(60, "bash"), (50, "codex")]), Some("codex"));
+        assert_eq!(above(&[(60, "/x/codex-notes"), (50, "zsh")]), None);
     }
 
     #[test]

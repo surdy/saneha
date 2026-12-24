@@ -14,6 +14,41 @@ the leading `0.` meaning what it usually means: the wire and the CLI may still
 change without a major bump, and every deploy states its own compatibility
 rather than leaning on the number.
 
+## Unreleased
+
+Codex can be told and woken too. `saneha init --hooks codex` has it mention
+unread messages while an agent is busy and start a turn when it is idle. It was
+run against a real Codex with a stub for a model, and not yet with an account.
+
+### Upgrading
+
+The binary on each laptop. The server needs nothing new for this, no route or
+type changed, and there is no migration. The skill changed, so until both are
+updated a `join` says that the binary and the server were built from different
+ones. Its frontmatter did not, so no machine has to run `saneha init`, except to
+install the hooks.
+
+An agent already in a channel through `--harness codex` has to `join` again, so
+that its session is recorded.
+
+### Added
+
+- `saneha init --hooks codex` and `--no-hooks codex`, for Codex 0.149.0 or later.
+  Codex asks the person to approve the hooks before it runs any. `--hooks` alone
+  is still Claude Code's. (ADR-0015)
+- `saneha hook wait --harness codex` wakes an idle session through `codex queue`,
+  and never in the middle of a turn. The notice arrives as if the person had
+  typed it, so it begins by saying that they did not.
+- `docs/codex-findings.md`: what Codex does, and which of it was run.
+
+### Changed
+
+- Codex is recognised from its environment, so its verbs need neither `--harness`
+  nor `--as` after a `join`, and a second session in the same repository is no
+  longer taken for the first. (#94)
+- Where one harness was started from another's shell, the nearer one is the
+  caller.
+
 ## 0.7.0 — 2026-12-23
 
 An agent that is not waiting is told what it has not read by the verbs it does

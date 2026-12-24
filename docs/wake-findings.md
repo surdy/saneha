@@ -20,15 +20,16 @@ participants: `saneha read wake-rehearsal-1 --all --as rehearsal-a`, and
 |---|---|---|---|
 | Claude Code | 1 — its own background wait wakes it | requester and responder, same host; requester, cross-laptop | `wake-rehearsal-1`, `xlaptop-1` |
 | Copilot CLI | 1 — its own background wait wakes it | responder, cross-laptop | `xlaptop-1` |
-| Codex | untested | — | none |
+| Codex | 1, through hooks and `codex queue`, with a stub for a model | woken idle, told busy | [codex-findings.md](codex-findings.md), 2026-12-23 |
 
 No harness has needed rung 2 or rung 3 in either run. The foreground-wait
 fallback in the skill was never exercised, because nothing fell back.
 
-Codex is installed on neither laptop, so nothing about it was run: its skill
-location, `~/.agents/skills`, is implemented in `saneha init` from the
-published documentation and has never been confirmed on a machine that has
-Codex on it.
+Codex was installed on neither laptop, so neither run has anything about it. It
+was looked at later and without an account, and
+[codex-findings.md](codex-findings.md) has what was found. At the time its skill
+location, `~/.agents/skills`, was in `saneha init` from the published
+documentation only.
 
 ## Run 1 — same-host rehearsal
 
@@ -114,9 +115,8 @@ page:
 
 ## Still unverified
 
-- Codex: not run at all, on either machine. Its rung is unknown, and the
-  `~/.agents/skills` install path is from documentation rather than from a
-  machine.
+- Codex with a real model. What has been run is in
+  [codex-findings.md](codex-findings.md).
 - Claude Code talking to Claude Code across two laptops: each side has been
   seen waking across laptops, but not both at once.
 - Long idles. The longest wait held in either run was about 15 seconds blocked;

@@ -19,7 +19,7 @@ Agreed 2026-09-04. Terms are defined in [CONTEXT.md](../CONTEXT.md); load-bearin
 
 - Identity is `name@host`. Host is the short hostname, lowercased.
 - Name is `--as` or `SANEHA_AS` if set, else `<repo-basename>-<harness>`.
-- Harness is detected from environment markers (`CLAUDECODE` for Claude Code); `--harness` overrides. Codex and Copilot markers are confirmed on the machine where they are installed.
+- Harness is detected from environment markers (`CLAUDECODE` for Claude Code); `--harness` overrides. Codex is detected from `CODEX_THREAD_ID` ([codex-findings.md](codex-findings.md)); Copilot's marker is confirmed on the machine where it is installed.
 - Identity is unique within a channel. A join under an identity that already exists resumes that participant: same name, same read cursor, the new harness session id recorded. Only when the existing participant's harness session is still live on the same host does the server grant a suffixed name (`-2`). The CLI always prints the granted identity.
 - Join records: identity, harness, host, working directory, harness session id, and optionally a Madari pane id.
 - `leave <channel>` writes a leave system message and marks the participant away. It stays in the transcript, can still be mentioned, and messages to it accumulate as unread. A later join resumes it. Away participants are skipped by any future wake rung.

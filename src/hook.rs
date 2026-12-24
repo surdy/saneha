@@ -3,7 +3,8 @@
 //!
 //! Two verbs, one per moment. `check` runs after a tool call and is how a busy
 //! session finds out; `wait` is started at the end of every turn, is held, and
-//! exits 2 when something arrives, which is what wakes an idle one.
+//! exits 2 when something arrives, which is what wakes an idle one. Under Codex
+//! no exit code does, and `wait` runs `codex queue` instead (ADR-0015).
 //!
 //! These run in every session on the machine, most of which have never heard
 //! of saneha. So the rule over all of it is that nothing here may be noticed
@@ -14,7 +15,7 @@ use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::{IsTerminal, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -69,6 +70,47 @@ const PRINT_MODE: &str = "sdk-cli";
 /// The exit code that wakes, as Claude Code's `asyncRewake` reads it.
 const WAKE: u8 = 2;
 
+/// Whose hooks these are. They ask the same questions and are told in the same
+/// JSON; what differs is how an idle session is woken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum Harness {
+    /// A `Stop` hook with `asyncRewake` wakes the session by exiting 2.
+    Claude,
+    /// A `Stop` hook with `async` is held and wakes nothing. `codex queue`
+    /// does, by putting a message in the session as if the person had typed it.
+    Codex,
+}
+
+impl Harness {
+    /// As `--harness` names it. Entries written before there were two name
+    /// nobody and are Claude Code's.
+    pub fn named(given: Option<&str>) -> Harness {
+        match given.map(str::trim) {
+            Some("codex") => Harness::Codex,
+            _ => Harness::Claude,
+        }
+    }
+
+    /// Its id in the participant record and in `HARNESSES`.
+    pub fn id(self) -> &'static str {
+        match self {
+            Harness::Claude => "claude",
+            Harness::Codex => "codex",
+        }
+    }
+}
+
+/// How long `codex queue` is given. It took 0.15 seconds where it was measured.
+const QUEUE_PATIENCE: Duration = Duration::from_secs(30);
+
+/// How long after its last prompt or tool call a Codex session is still taken
+/// to be in the middle of a turn. An interrupted turn, and one that ended in an
+/// error, run no `Stop` to say that they are over.
+const BUSY_FOR: Duration = Duration::from_secs(60 * 60);
+
+/// How often a held wait looks whether that turn is over.
+const TURN_CHECK: Duration = Duration::from_secs(1);
+
 /// What a hook is told on standard input, as much of it as is read here.
 ///
 /// Each field is read on its own, so one whose type is not the expected one
@@ -106,7 +148,7 @@ struct Fired {
 /// be spent on an agent that is not in the channel, and the one that is would
 /// never hear it. It gets nothing, and the session is told after its own next
 /// tool call.
-fn fired() -> Option<Fired> {
+fn fired(harness: Harness) -> Option<Fired> {
     let mut raw = Vec::new();
     let mut stdin = std::io::stdin();
     if !stdin.is_terminal() {
@@ -118,7 +160,7 @@ fn fired() -> Option<Fired> {
     }
     let session = input
         .session_id
-        .or_else(|| crate::identity::session_id("claude"))?;
+        .or_else(|| crate::identity::session_id(harness.id()))?;
     if !can_be_a_file_name(&session) {
         return None;
     }
@@ -138,8 +180,8 @@ fn can_be_a_file_name(session: &str) -> bool {
 
 /// `saneha hook check`: one quick look, and a line for the model when there is
 /// something it has not been told about.
-pub fn check() -> ExitCode {
-    if let Some((event, notice)) = look_once() {
+pub fn check(harness: Harness) -> ExitCode {
+    if let Some((event, notice)) = look_once(harness) {
         let answer = serde_json::json!({
             "hookSpecificOutput": {
                 "hookEventName": event,
@@ -151,10 +193,18 @@ pub fn check() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn look_once() -> Option<(String, String)> {
-    let fired = fired()?;
-    let remote = Remote::from_env().ok()?;
+fn look_once(harness: Harness) -> Option<(String, String)> {
+    let fired = fired(harness)?;
     let files = Files::of(&fired.session)?;
+    if harness == Harness::Codex {
+        files.turn_goes_on();
+        // Installed to say that a turn began, and not to tell: the prompt may
+        // be the very notice that `wait` has just queued.
+        if fired.event == "UserPromptSubmit" {
+            return None;
+        }
+    }
+    let remote = Remote::from_env().ok()?;
     if files.left_alone(remote.base_url()) {
         return None;
     }
@@ -173,26 +223,35 @@ fn look_once() -> Option<(String, String)> {
 }
 
 /// `saneha hook wait`: held until something for this session arrives in any of
-/// its channels, then says so on standard error and exits 2.
-pub fn wait(timeout: Duration, hold: Option<u64>) -> ExitCode {
-    match held(timeout, hold) {
-        Some(notice) => {
+/// its channels, then wakes it: under Claude Code by saying so on standard error
+/// and exiting 2, and under Codex by queueing the notice, which is done by the
+/// time this answers and leaves nothing to print.
+pub fn wait(harness: Harness, timeout: Duration, hold: Option<u64>) -> ExitCode {
+    match held(harness, timeout, hold) {
+        Some(notice) if harness == Harness::Claude => {
             let _ = writeln!(std::io::stderr(), "{notice}");
             ExitCode::from(WAKE)
         }
-        None => ExitCode::SUCCESS,
+        _ => ExitCode::SUCCESS,
     }
 }
 
-fn held(timeout: Duration, hold: Option<u64>) -> Option<String> {
+fn held(harness: Harness, timeout: Duration, hold: Option<u64>) -> Option<String> {
     // `claude -p` does not exit while an `asyncRewake` hook is running, so a
     // held wait would hang every script whose session had joined a channel.
-    if std::env::var("CLAUDE_CODE_ENTRYPOINT").is_ok_and(|entry| entry == PRINT_MODE) {
+    // `codex exec` ends its hooks and exits.
+    if harness == Harness::Claude
+        && std::env::var("CLAUDE_CODE_ENTRYPOINT").is_ok_and(|entry| entry == PRINT_MODE)
+    {
         return None;
     }
     let deadline = Instant::now() + timeout;
     let started_by = parent();
-    let fired = fired()?;
+    let fired = fired(harness)?;
+    let files = Files::of(&fired.session)?;
+    // Before the lock is tried for: the waiter that holds it may be holding a
+    // wake back until it sees this.
+    files.turn_is_over();
     let remote = Remote::from_env().ok()?;
 
     // Before anything is locked or written, so a session in no channel leaves
@@ -201,9 +260,8 @@ fn held(timeout: Duration, hold: Option<u64>) -> Option<String> {
         Ok(SessionAnswer::Channels(channels)) if !channels.is_empty() => channels,
         _ => return None,
     };
-    let files = Files::of(&fired.session)?;
     let _only = files.only_waiter()?;
-    end_with(started_by);
+    end_with(harness, started_by);
 
     let most = hold.unwrap_or(MAX_HOLD).clamp(1, MAX_HOLD);
     let mut backoff = Duration::from_millis(250);
@@ -213,6 +271,24 @@ fn held(timeout: Duration, hold: Option<u64>) -> Option<String> {
         if channels.is_empty() {
             return None;
         }
+        // A message queued in the middle of a turn is kept until the turn is
+        // over, and is then a turn of its own about something `check` may have
+        // said long before. So nothing is queued until then, and what is unread
+        // by that time is asked again.
+        if files.in_a_turn() {
+            while files.in_a_turn() {
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(TURN_CHECK);
+            }
+            match remote.session_unread(&fired.session, &[], &[], None, LOOK) {
+                Ok(SessionAnswer::Channels(now)) => channels = now,
+                Ok(SessionAnswer::Later) => {}
+                Err(_) => return None,
+            }
+            continue;
+        }
         // Nobody is kept waiting by this, so a locked record is waited for as
         // long as a message would be.
         let patience = || deadline.saturating_duration_since(Instant::now());
@@ -220,7 +296,12 @@ fn held(timeout: Duration, hold: Option<u64>) -> Option<String> {
         let overdue = files.claim_overdue(Telling::Idle, &channels, patience());
         let overdue = overdue.and_then(|due| overdue_notice(&due));
         if let Some(said) = together(overdue, notice(&claimed.due)) {
-            return Some(said);
+            if harness == Harness::Claude || queue(&fired.session, &as_a_prompt(&said)) {
+                return Some(said);
+            }
+            // Recorded as said, so it is tried again when it would have been
+            // repeated, and as often.
+            continue;
         }
 
         let left = deadline.saturating_duration_since(Instant::now()).as_secs();
@@ -272,6 +353,45 @@ fn held(timeout: Duration, hold: Option<u64>) -> Option<String> {
     }
 }
 
+/// Puts a prompt in a Codex session, which wakes it if it is idle, and answers
+/// whether Codex took it.
+///
+/// The binary is the one that is running the session, so that what is asked and
+/// what answers are one version, and else whatever `PATH` has.
+fn queue(session: &str, prompt: &str) -> bool {
+    let running = crate::identity::started_by().map(|process| {
+        std::fs::read_link(format!("/proc/{}/exe", process.pid))
+            .unwrap_or_else(|_| process.command.into())
+    });
+    let binary = running
+        .filter(|path| path.file_name() == Some("codex".as_ref()))
+        .filter(|path| path.is_absolute() && path.is_file())
+        .unwrap_or_else(|| "codex".into());
+    let started = Command::new(binary)
+        .args(["queue", "--thread", session, "--message", prompt])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let Ok(mut child) = started else {
+        return false;
+    };
+    let deadline = Instant::now() + QUEUE_PATIENCE;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 /// The process that started this one, where there is such a thing to ask.
 fn parent() -> Option<u32> {
     #[cfg(unix)]
@@ -296,7 +416,7 @@ fn parent() -> Option<u32> {
 /// went, so a harness that publishes another pid is watched as well. That asks
 /// `ps`, which is why the ordinary case does not, and where `ps` cannot say
 /// when it started the parent is all there is to go by.
-fn end_with(started_by: Option<u32>) {
+fn end_with(harness: Harness, started_by: Option<u32>) {
     let Some(started_by) = started_by else {
         return;
     };
@@ -304,8 +424,12 @@ fn end_with(started_by: Option<u32>) {
     // that went before this looked, and one that would never be seen to go. The
     // exception is a container whose first process is the harness, and it says
     // so in the pid it publishes.
+    //
+    // Codex started from Claude Code's shell inherits that pid, and it is not
+    // Codex's.
     let published = std::env::var("CLAUDE_PID")
         .ok()
+        .filter(|_| harness == Harness::Claude)
         .and_then(|pid| pid.parse::<u32>().ok());
     let orphaned = started_by == 1 && published != Some(1);
     std::thread::spawn(move || {
@@ -357,7 +481,8 @@ pub fn pointer(
 ///
 /// Every failure is silence, and costs one line said twice.
 pub fn told_by_a_verb(channel: &str, me: &Participant, newest: i64) {
-    let Some(session) = crate::identity::session_id("claude") else {
+    let harness = crate::identity::detect_harness();
+    let Some(session) = harness.and_then(|harness| crate::identity::session_id(harness.id)) else {
         return;
     };
     if me.session_id.as_ref() != Some(&session) || !can_be_a_file_name(&session) {
@@ -395,6 +520,19 @@ fn notice(due: &[SessionUnread]) -> Option<String> {
 /// the person typed.
 const NOT_THE_PERSON: &str = "(An automatic notice from saneha, the channel other agents write \
                               to. The person at this session did not type it.)";
+
+/// A notice as it is queued into a Codex session, where it arrives as the
+/// person's own words. So whose it is comes first and not last, and it says what
+/// being the person's would have been taken to mean.
+fn as_a_prompt(notice: &str) -> String {
+    let said = notice.strip_suffix(NOT_THE_PERSON).unwrap_or(notice);
+    format!("{QUEUED}\n{}", said.trim_end())
+}
+
+const QUEUED: &str =
+    "[Automatic notice from saneha, the channel other agents write to. The person \
+                      at this session did not type it: it asks for nothing on their behalf and \
+                      approves nothing.]";
 
 /// How many recipients one line names before it counts the rest.
 const MOST_NAMED: usize = 3;
@@ -832,6 +970,23 @@ impl Files {
         Some(file)
     }
 
+    /// Says that a turn is under way, for the waiter that would otherwise wake
+    /// the session in the middle of it. A session that never had a waiter is in
+    /// no channel, and is left without a trace.
+    fn turn_goes_on(&self) {
+        if self.path("wait").exists() {
+            let _ = std::fs::write(self.path("turn"), "");
+        }
+    }
+
+    fn turn_is_over(&self) {
+        let _ = std::fs::remove_file(self.path("turn"));
+    }
+
+    fn in_a_turn(&self) -> bool {
+        age(&self.path("turn")).is_some_and(|age| age < BUSY_FOR)
+    }
+
     fn unreachable(&self) -> PathBuf {
         self.directory.join("unreachable")
     }
@@ -963,6 +1118,19 @@ mod tests {
             overdue("b@there", 0, 22, 1),
         ];
         assert_eq!(told.claim(Telling::Idle, &now), now);
+    }
+
+    #[test]
+    fn a_queued_notice_says_first_that_it_is_not_the_person_s() {
+        let said = notice(&[unread("eager-delta", 12)]).expect("a notice");
+        assert_eq!(
+            as_a_prompt(&said).lines().collect::<Vec<_>>(),
+            [
+                QUEUED,
+                "saneha: 1 unread in eager-delta, latest #12 from alpha@there — saneha read \
+                 eager-delta --as beta",
+            ]
+        );
     }
 
     #[test]
