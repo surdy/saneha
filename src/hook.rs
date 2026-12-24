@@ -69,6 +69,10 @@ const KEEP_FILES: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// in a hook's environment on 2.1.357 and in none of its documentation.
 const PRINT_MODE: &str = "sdk-cli";
 
+/// And what it sets it to in a terminal, the one place an idle session has been
+/// seen to be woken (docs/hook-findings.md).
+const TERMINAL: &str = "cli";
+
 /// The exit code that wakes, as Claude Code's `asyncRewake` reads it.
 const WAKE: u8 = 2;
 
@@ -226,8 +230,21 @@ fn look_once(harness: Harness) -> Option<(String, String)> {
     let claimed = files.claim(Telling::Busy, &channels, LOCK_PATIENCE)?;
     let overdue = files.claim_overdue(Telling::Busy, &channels, LOCK_PATIENCE);
     let overdue = overdue.and_then(|due| overdue_notice(&due));
-    Some((fired.event, together(overdue, notice(&claimed.due))?))
+    let promise = (harness == Harness::Claude
+        && std::env::var("CLAUDE_CODE_ENTRYPOINT").is_ok_and(|entry| entry == TERMINAL)
+        && !channels.is_empty()
+        && files.promise())
+    .then(|| format!("{PROMISE}\n{NOT_THE_PERSON}"));
+    let news = together(overdue, notice(&claimed.due));
+    Some((fired.event, together(promise, news)?))
 }
+
+/// What tells an agent to leave the waiting to the hooks. It is a hook that
+/// says so, and not `init` or `join`, because one that is speaking is one that
+/// runs in this session, and a line in a settings file is not.
+const PROMISE: &str = "saneha: its hooks are running in this session, so you will be woken when a \
+                       message for you arrives. Run no `saneha wait`, and stop one you \
+                       started: read, act, reply, and end your turn.";
 
 /// `saneha hook wait`: held until something for this session arrives in any of
 /// its channels, then wakes it: under Claude Code by saying so on standard error
@@ -263,12 +280,43 @@ fn held(harness: Harness, timeout: Duration, hold: Option<u64>) -> Option<String
 
     // Before anything is locked or written, so a session in no channel leaves
     // no trace of having been asked about.
-    let mut channels = match remote.session_unread(&fired.session, &[], &[], None, LOOK) {
+    //
+    // An agent that was told to run no wait has only this one, so it does not
+    // give up on a server that is away, nor on whatever else answers for it.
+    // Any other session may be in no channel.
+    let promised = files.promised();
+    let look = || match remote.session_unread(&fired.session, &[], &[], None, LOOK) {
+        Err(_) if promised => Ok(SessionAnswer::Later),
+        answer => answer,
+    };
+    let mut first = look();
+    let mut only = None;
+    if promised && matches!(first, Ok(SessionAnswer::Later)) {
+        only = Some(files.only_waiter()?);
+        end_with(harness, started_by);
+        let mut pause = Duration::from_millis(250);
+        while matches!(first, Ok(SessionAnswer::Later)) {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return None;
+            }
+            std::thread::sleep(pause.min(left));
+            pause = (pause * 2).min(LONGEST_BACKOFF);
+            first = look();
+        }
+    }
+    let mut channels = match first {
         Ok(SessionAnswer::Channels(channels)) if !channels.is_empty() => channels,
         _ => return None,
     };
-    let _only = files.only_waiter()?;
-    end_with(harness, started_by);
+    let _only = match only {
+        Some(only) => only,
+        None => {
+            let only = files.only_waiter()?;
+            end_with(harness, started_by);
+            only
+        }
+    };
 
     let most = hold.unwrap_or(MAX_HOLD).clamp(1, MAX_HOLD);
     let mut backoff = Duration::from_millis(250);
@@ -355,11 +403,11 @@ fn held(harness: Harness, timeout: Duration, hold: Option<u64>) -> Option<String
             // A restart, or a laptop between networks. Giving up here would
             // leave the session deaf until its next turn ended, and nobody is
             // kept waiting by this, so it is ridden out until the timeout.
-            Ok(SessionAnswer::Later) => {
+            Err(_) if !promised => return None,
+            Ok(SessionAnswer::Later) | Err(_) => {
                 std::thread::sleep(backoff.min(Duration::from_secs(left)));
                 backoff = (backoff * 2).min(LONGEST_BACKOFF);
             }
-            Err(_) => return None,
         }
     }
 }
@@ -1033,6 +1081,22 @@ impl Files {
         let _ = file.set_len(0);
         let _ = writeln!(file, "{}", std::process::id());
         Some(file)
+    }
+
+    /// Records that the session is being told the hooks will wake it, and
+    /// answers whether this is the first time. Making the file is the claim, so
+    /// of several tool calls at once one says it.
+    fn promise(&self) -> bool {
+        let _ = std::fs::create_dir_all(&self.directory);
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.path("promised"))
+            .is_ok()
+    }
+
+    fn promised(&self) -> bool {
+        self.path("promised").exists()
     }
 
     /// Says that a turn is under way, for the waiter that would otherwise wake

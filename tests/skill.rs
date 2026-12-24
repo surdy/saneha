@@ -34,6 +34,10 @@ fn saneha(home: &TempDir, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_saneha"))
         .args(args)
         .env("HOME", home.path())
+        // `init` writes under these where they are set, and they are the
+        // settings of whoever runs the tests.
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env_remove("XDG_CONFIG_HOME")
         .output()
         .expect("run the saneha binary")
 }
@@ -182,6 +186,10 @@ fn the_skill_says_what_a_harness_needs_to_find_and_follow_it() {
         "unless you can see it still",
         "Before a long blocking command, `read`",
         "say on stderr when you have unread",
+        // An agent the hooks wake must not also wait, and one they do not wake
+        // must: only the notice tells the two apart (ADR-0013).
+        "Then run no `saneha wait`",
+        "With no such notice, the loop is yours to run",
     ] {
         assert!(skill.contains(said), "the skill has to say {said:?}");
     }
@@ -228,7 +236,7 @@ fn the_skill_says_what_a_harness_needs_to_find_and_follow_it() {
         // nothing here can tell which of binary and server is behind. No
         // re-read after `init`: since ADR-0006 the instructions come from the
         // binary, so a second `saneha skill` returns what the agent holds.
-        "run `saneha init` when it names your",
+        "person before you run `saneha init`",
         "tell the person when it",
     ] {
         assert!(skill.contains(said), "the skill has to say {said:?}");
@@ -254,10 +262,14 @@ fn the_skill_says_what_a_harness_needs_to_find_and_follow_it() {
     //
     // 209 became 211 for Codex: that its hooks may be there, and that a saneha
     // command in its sandbox reaches no server.
+    //
+    // 211 became 218 for the hooks doing the waiting under Claude Code. The
+    // loop stays for a session without them, so nothing could be taken out.
+    // Two of the lines are for `init`, which now edits the person's settings.
     let lines = skill.lines().count();
     assert!(
-        lines <= 211,
-        "the skill is {lines} lines; keep it within 211"
+        lines <= 218,
+        "the skill is {lines} lines; keep it within 218"
     );
 
     // CONTEXT.md's avoid-list: the machine part of an identity is the host.
@@ -510,8 +522,12 @@ fn a_dry_run_calls_a_write_that_cannot_happen_a_failure() {
     let output = saneha(&home, &["init", "--dry-run"]);
     let said = String::from_utf8_lossy(&output.stdout);
 
-    assert!(said.contains("failed"), "{said}");
-    assert!(!said.contains("installed"), "{said}");
+    // The skill's line: the hooks beside it can be written, and have their own.
+    let skill = said.lines().find(|line| line.contains("SKILL.md"));
+    assert!(
+        skill.is_some_and(|line| line.starts_with("failed")),
+        "{said}"
+    );
     assert_eq!(output.status.code(), Some(1));
     // The directory that is in the way is still a directory.
     assert!(installed_at(&home, ".claude/skills").is_dir());

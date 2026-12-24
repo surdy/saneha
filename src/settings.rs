@@ -100,8 +100,11 @@ pub fn install(harness: Harness, path: &Path, command: &str, dry_run: bool) -> R
         (true, None) => Action::Installed,
         (true, Some(_)) => Action::Updated,
     };
-    if changed && !dry_run {
-        save(path, &settings)?;
+    if changed {
+        may_be_written(path)?;
+        if !dry_run {
+            save(path, &settings)?;
+        }
     }
     Ok(Installed {
         path: path.to_path_buf(),
@@ -120,8 +123,11 @@ pub fn remove(harness: Harness, path: &Path, dry_run: bool) -> Result<Installed>
     let mut settings = read(path)?.unwrap_or_else(|| json!({}));
     let changed =
         strip(harness, &mut settings).with_context(|| format!("{shown} was left alone"))?;
-    if changed && !dry_run {
-        save(path, &settings)?;
+    if changed {
+        may_be_written(path)?;
+        if !dry_run {
+            save(path, &settings)?;
+        }
     }
     Ok(Installed {
         path: path.to_path_buf(),
@@ -149,6 +155,22 @@ fn read(path: &Path) -> Result<Option<Value>> {
     serde_json::from_str(&raw)
         .map(Some)
         .with_context(|| format!("{shown} is not valid JSON, so it was left alone"))
+}
+
+/// Refuses a link to nothing and a read-only file. A rename would get past
+/// both, and each is somebody saying that this file is kept from somewhere else
+/// or is not to be changed.
+fn may_be_written(path: &Path) -> Result<()> {
+    let shown = path.display();
+    if path.is_symlink() && !path.exists() {
+        return Err(anyhow!(
+            "{shown} is a link to a file that is not there, so it was left alone"
+        ));
+    }
+    if std::fs::metadata(path).is_ok_and(|file| file.permissions().readonly()) {
+        return Err(anyhow!("{shown} is read-only, so it was left alone"));
+    }
+    Ok(())
 }
 
 fn save(path: &Path, settings: &Value) -> Result<()> {
@@ -257,6 +279,9 @@ fn merge(harness: Harness, settings: &mut Value, command: &str) -> Result<bool> 
             // guard. A timeout that is there is kept, being the one number a
             // person might have tuned.
             Some((Form::Written, handler)) => {
+                if let Some(handler) = handler.as_object_mut() {
+                    handler.shift_remove("args");
+                }
                 for (key, value) in handler_for(harness, verb, command) {
                     if key != "timeout" || handler.get("timeout").is_none() {
                         handler[&key] = value;
@@ -278,25 +303,22 @@ fn merge(harness: Harness, settings: &mut Value, command: &str) -> Result<bool> 
 /// any older one, exits 2 on it, and 2 is the code that wakes. So the binary is
 /// asked first whether it has the verb, and one that has not, or is not there,
 /// is exit 0 and silence. The shell ends in `exec`, so the harness itself is
-/// the parent, which is how a held wait knows when to end; and the path is an
-/// argument rather than part of the script, so it needs no quoting. Codex takes
-/// one string and gives it to the person's own shell, whichever that is, so
-/// there it is quoted after all, in the one way all of them read.
+/// the parent, which is how a held wait knows when to end.
+///
+/// It is one string, with no `args`. Claude Code before 2.1.139 ignores that
+/// key, and an entry of `/bin/sh` with its script in `args` was then a bare
+/// shell, which read the hook's JSON, tool output and all, as commands. The
+/// string goes to a shell that may be the person's own, so the path is quoted
+/// in the one way all of them read.
 fn handler_for(harness: Harness, verb: &str, binary: &str) -> Map<String, Value> {
     let mut handler = Map::new();
     handler.insert("type".to_string(), json!("command"));
+    let binary = binary.replace('\'', r"'\''");
+    let command = format!("{}'{binary}'", before_the_binary(harness, verb));
+    handler.insert("command".to_string(), json!(command));
     let held = match harness {
-        Harness::Claude => {
-            handler.insert("command".to_string(), json!("/bin/sh"));
-            handler.insert("args".to_string(), json!(["-c", guarded(verb), binary]));
-            "asyncRewake"
-        }
-        Harness::Codex => {
-            let binary = binary.replace('\'', r"'\''");
-            let command = format!("{}'{binary}'", before_the_binary(verb));
-            handler.insert("command".to_string(), json!(command));
-            "async"
-        }
+        Harness::Claude => "asyncRewake",
+        Harness::Codex => "async",
     };
     if verb == "wait" {
         handler.insert(held.to_string(), json!(true));
@@ -307,22 +329,26 @@ fn handler_for(harness: Harness, verb: &str, binary: &str) -> Map<String, Value>
     handler
 }
 
-/// The script of an installed entry. [`recognised`] knows one by being exactly
-/// this, so when this is reworded after a release, the released wording has to
-/// be kept there too, or `init` will neither upgrade nor remove it.
+/// The script 0.7.0 and 0.8.0 wrote for Claude Code, in `args`. It is kept so
+/// that [`recognised`] knows those entries, and `init` upgrades or removes them.
 fn guarded(verb: &str) -> String {
     format!(
         "\"$0\" hook {verb} --help </dev/null >/dev/null 2>&1 || exit 0; exec \"$0\" hook {verb}"
     )
 }
 
-/// A Codex entry up to the binary, which is the last word of it. The outer
-/// shell ends in `exec` for the reason the script does. Like [`guarded`], a
-/// released wording is one to keep recognising.
-fn before_the_binary(verb: &str) -> String {
+/// An installed entry up to the binary, which is the last word of it. The outer
+/// shell ends in `exec` for the reason the script does. [`recognised`] knows an
+/// entry by being exactly this, so when it is reworded after a release, the
+/// released wording has to be kept there too.
+fn before_the_binary(harness: Harness, verb: &str) -> String {
+    let named = match harness {
+        Harness::Claude => "",
+        Harness::Codex => " --harness codex",
+    };
     format!(
         "exec /bin/sh -c '\"$0\" hook {verb} --help </dev/null >/dev/null 2>&1 || exit 0; \
-         exec \"$0\" hook {verb} --harness codex' "
+         exec \"$0\" hook {verb}{named}' "
     )
 }
 
@@ -338,10 +364,8 @@ enum Form {
 /// like it, is somebody's own: it is not this module's to edit or to remove.
 fn recognised(harness: Harness, handler: &Value, verb: &str) -> Option<Form> {
     let command = handler.get("command")?.as_str()?;
-    if harness == Harness::Codex {
-        if let Some(binary) = command.strip_prefix(&before_the_binary(verb)) {
-            return (plain_words(binary)?.len() == 1).then_some(Form::Written);
-        }
+    if let Some(binary) = command.strip_prefix(&before_the_binary(harness, verb)) {
+        return (plain_words(binary)?.len() == 1).then_some(Form::Written);
     }
     let Some(args) = handler.get("args") else {
         let words = plain_words(command)?;
@@ -485,13 +509,12 @@ mod tests {
         assert_eq!(first.action, Action::Installed);
         let script = |verb: &str| {
             format!(
-                "\"$0\" hook {verb} --help </dev/null >/dev/null 2>&1 || exit 0; \
-                 exec \"$0\" hook {verb}"
+                "exec /bin/sh -c '\"$0\" hook {verb} --help </dev/null >/dev/null 2>&1 || exit 0; \
+                 exec \"$0\" hook {verb}' '{BINARY}'"
             )
         };
         let check = json!([{"hooks": [{
-            "type": "command", "command": "/bin/sh", "args": ["-c", script("check"), BINARY],
-            "timeout": 10
+            "type": "command", "command": script("check"), "timeout": 10
         }]}]);
         assert_eq!(
             read(&path),
@@ -499,8 +522,7 @@ mod tests {
                 "PostToolUse": check,
                 "PostToolUseFailure": check,
                 "Stop": [{"hooks": [{
-                    "type": "command", "command": "/bin/sh",
-                    "args": ["-c", script("wait"), BINARY],
+                    "type": "command", "command": script("wait"),
                     "asyncRewake": true, "timeout": 86400
                 }]}]
             }})
@@ -551,7 +573,8 @@ mod tests {
         let after = read(&path);
         let stop = &after["hooks"]["Stop"];
         assert_eq!(stop.as_array().map(Vec::len), Some(1));
-        assert_eq!(stop[0]["hooks"][0]["args"][2], BINARY);
+        let command = stop[0]["hooks"][0]["command"].as_str().expect("command");
+        assert!(command.ends_with("'/opt/bin/saneha'"), "{command}");
         assert_eq!(stop[0]["hooks"][0]["timeout"], 7200);
     }
 
@@ -569,19 +592,62 @@ mod tests {
         }})
     }
 
+    /// What 0.7.0 and 0.8.0 wrote, which a Claude Code before 2.1.139 takes for
+    /// a shell with nothing to run but the hook's own input.
+    fn in_args() -> Value {
+        let group = |verb: &str| {
+            json!([{"hooks": [{
+                "type": "command", "command": "/bin/sh",
+                "args": ["-c", guarded(verb), "/old/saneha"], "timeout": 10
+            }]}])
+        };
+        let mut wait = group("wait");
+        wait[0]["hooks"][0]["asyncRewake"] = json!(true);
+        wait[0]["hooks"][0]["timeout"] = json!(86400);
+        json!({"hooks": {
+            "PostToolUse": group("check"), "PostToolUseFailure": group("check"), "Stop": wait
+        }})
+    }
+
     #[test]
-    fn an_entry_from_before_the_guard_becomes_the_one_a_fresh_install_writes() {
-        let (_directory, path) = directory();
-        std::fs::write(&path, unguarded().to_string()).expect("seed");
-        assert_eq!(
-            install(Harness::Claude, &path, BINARY, false)
-                .expect("install")
-                .action,
-            Action::Updated
-        );
-        let (_fresh_directory, fresh) = directory();
-        install(Harness::Claude, &fresh, BINARY, false).expect("install");
-        assert_eq!(read(&path), read(&fresh));
+    fn a_released_entry_becomes_the_one_a_fresh_install_writes() {
+        for released in [unguarded(), in_args()] {
+            let (_directory, path) = directory();
+            std::fs::write(&path, released.to_string()).expect("seed");
+            assert_eq!(
+                install(Harness::Claude, &path, BINARY, false)
+                    .expect("install")
+                    .action,
+                Action::Updated
+            );
+            let (_fresh_directory, fresh) = directory();
+            install(Harness::Claude, &fresh, BINARY, false).expect("install");
+            assert_eq!(read(&path), read(&fresh));
+
+            std::fs::write(&path, released.to_string()).expect("seed");
+            remove(Harness::Claude, &path, false).expect("remove");
+            assert_eq!(read(&path), json!({}));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_file_and_a_link_to_nothing_are_left_alone() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (directory, path) = directory();
+        std::fs::write(&path, "{}").expect("seed");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).expect("mode");
+        install(Harness::Claude, &path, BINARY, true).expect_err("so says a dry run");
+        let refused = install(Harness::Claude, &path, BINARY, false).expect_err("read-only");
+        assert!(refused.to_string().contains("read-only"), "{refused}");
+        assert_eq!(std::fs::read_to_string(&path).expect("read"), "{}");
+
+        let link = directory.path().join("link.json");
+        std::os::unix::fs::symlink("nowhere.json", &link).expect("link");
+        let refused = install(Harness::Claude, &link, BINARY, false).expect_err("dangling");
+        assert!(refused.to_string().contains("not there"), "{refused}");
+        assert!(link.is_symlink());
     }
 
     #[test]
@@ -882,14 +948,17 @@ mod tests {
         assert!(ours("saneha hook wait --harness codex"));
         assert!(ours(&format!(
             "{}'/x/saneha-dev'",
-            before_the_binary("wait")
+            before_the_binary(Harness::Codex, "wait")
         )));
         assert!(!ours("saneha hook wait"));
         assert!(!ours("saneha hook wait --harness codex; tidy"));
         assert!(!ours(&format!(
             "{}'/x/saneha'; tidy",
-            before_the_binary("wait")
+            before_the_binary(Harness::Codex, "wait")
         )));
-        assert!(!ours(&format!("{}'/x/saneha'", before_the_binary("check"))));
+        assert!(!ours(&format!(
+            "{}'/x/saneha'",
+            before_the_binary(Harness::Codex, "check")
+        )));
     }
 }

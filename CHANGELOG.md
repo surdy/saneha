@@ -14,6 +14,45 @@ the leading `0.` meaning what it usually means: the wire and the CLI may still
 change without a major bump, and every deploy states its own compatibility
 rather than leaning on the number.
 
+## Unreleased
+
+Claude Code does the waiting. `saneha init` now installs the hooks that wake an
+idle agent and tell a busy one what is unread, and an agent they serve no longer
+runs `saneha wait` itself.
+
+### Upgrading
+
+The server first, then the binary on each laptop, and then `saneha init` there,
+which is what adds the hooks. There is no migration and no change to any route.
+**`saneha init` now writes to Claude Code's `settings.json`.** It adds its own
+three entries and leaves the rest. `saneha init --no-hooks` takes them out and
+is remembered; one asked of 0.8.0 was not, so ask again. A session idle for
+more than a day stops being woken until somebody speaks to it.
+
+**If you ran `saneha init --hooks` with 0.7.0 or 0.8.0 on a machine whose Claude
+Code is older than 2.1.139, run `saneha init` with this one now.** That Claude
+Code ignores part of the entry those wrote, and runs what the hook is given,
+tool output included, as shell commands. The entry is now one that every version
+reads the same way. An 0.8.0 binary does not know it: to go back, run
+`saneha init --no-hooks` with this one first.
+
+### For the person
+
+- **`saneha init` installs Claude Code's hooks**, where there is a Claude Code.
+  `--hooks` is needed only to undo a `--no-hooks`, and for Codex, whose hooks are
+  still added only by `--hooks codex`. A settings file that is read-only, or a
+  link to nothing, is left alone.
+
+### For the agents
+
+- **The first tool result after a join says that the hooks do the waiting.** The
+  skill says to run no wait then, and keeps the loop for a session that was not
+  told: another harness, `claude -p`, the SDK, or a machine with no hooks.
+- **`saneha hook wait` rides out a server that is away when a turn ends**, for a
+  session that was told to rely on it. It used to give up until the next turn.
+- **A stale skill pointer is the person's to refresh.** `join` and the skill now
+  say to ask before running `saneha init`, since it edits Claude Code's settings.
+
 ## 0.8.0 — 2026-12-23
 
 Codex can be told and woken too. `saneha init --hooks codex` has it mention

@@ -399,19 +399,19 @@ pub struct InitArgs {
     #[arg(long, value_name = "URL")]
     pub url: Option<String>,
 
-    /// Also add hooks to a harness's user settings, so that it tells an agent
-    /// about unread messages by itself
+    /// Add hooks to a harness's user settings, so that it tells an agent about
+    /// unread messages by itself. Claude Code's are added without asking
     ///
-    /// For Claude Code, or for the harness named. Opt-in while the idle wake is
-    /// unproven; docs/hook-spike.md is how to prove it. Other settings and other
-    /// hooks are left as they are, and a file that is not valid JSON is refused.
-    /// `--no-hooks` undoes it. Codex runs no hook before you have approved it.
+    /// Needed for Codex, which runs no hook before you have approved it, and for
+    /// Claude Code after a `--no-hooks`. Other settings and other hooks are left
+    /// as they are, and a file that is not valid JSON is refused.
     #[arg(long, value_name = "HARNESS", num_args = 0..=1, default_missing_value = "claude")]
     pub hooks: Option<hook::Harness>,
 
     /// Take those hooks out again, and nothing else
     ///
     /// Only entries that run `saneha hook` and do nothing besides are removed.
+    /// For Claude Code it is remembered, and a later `init` leaves them out.
     #[arg(
         long,
         value_name = "HARNESS",
@@ -574,12 +574,22 @@ fn init(args: InitArgs) -> Result<()> {
     // error rather than a line lost under the list of pointers that did land.
     let saved = save_url(args.url.as_deref(), args.dry_run)?;
 
-    let hooks = change_hooks(&home, &args)?;
+    // Hooks nobody asked for by name must not cost the report of the rest, so
+    // what went wrong with them is said after it.
+    let asked = args.hooks.is_some() || args.no_hooks.is_some();
+    let (hooks, refused) = match change_hooks(&home, &args) {
+        Ok(hooks) => (hooks, Ok(())),
+        Err(err) if asked => return Err(err),
+        Err(err) => (
+            None,
+            Err(err.context("Claude Code's hooks were not installed")),
+        ),
+    };
 
     if args.json {
         let answer = serde_json::json!({"skills": outcomes, "url": saved, "hooks": hooks});
         write_out(&format!("{}\n", serde_json::to_string_pretty(&answer)?))?;
-        return failures(&outcomes);
+        return failures(&outcomes).and(refused);
     }
 
     if let Some(saved) = &saved {
@@ -603,14 +613,15 @@ fn init(args: InitArgs) -> Result<()> {
     }
 
     if outcomes.is_empty() {
-        return say(&format!(
+        say(&format!(
             "no harness found: none of {} is there, so nothing was installed",
             skill::HARNESSES
                 .iter()
                 .map(|harness| format!("~/{}", harness.skills_dir))
                 .collect::<Vec<_>>()
                 .join(", ")
-        ));
+        ))?;
+        return refused;
     }
 
     let width = outcomes
@@ -635,32 +646,61 @@ fn init(args: InitArgs) -> Result<()> {
         lines.push('\n');
     }
     write_out(&lines)?;
-    failures(&outcomes)
+    failures(&outcomes).and(refused)
 }
 
-/// Adds the hooks or takes them out, when either was asked for, and only then
-/// (ADR-0013).
+/// Keeps what was asked about Claude Code's hooks for the next plain `init`.
+/// Codex's are never installed by one, so there is nothing to keep.
+fn remember_hooks(harness: hook::Harness, wanted: bool, dry_run: bool) -> Result<()> {
+    match config::path() {
+        Some(path) if harness == hook::Harness::Claude && !dry_run => {
+            config::allow_hooks(&path, wanted)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Adds the hooks or takes them out (ADR-0013). Asked for neither, it adds
+/// Claude Code's where there is a Claude Code, unless they were refused here
+/// before.
 ///
 /// They run this very binary by its full path, because a harness's `PATH` is
 /// not a shell's and a hook that cannot be found is one nobody hears from.
 fn change_hooks(home: &std::path::Path, args: &InitArgs) -> Result<Option<settings::Installed>> {
     if let Some(harness) = args.no_hooks {
         let path = settings::path(harness, home);
-        return settings::remove(harness, &path, args.dry_run).map(Some);
+        // First, so that a removal that fails is still a refusal.
+        remember_hooks(harness, false, args.dry_run)?;
+        let removed = settings::remove(harness, &path, args.dry_run)?;
+        if harness == hook::Harness::Claude && removed.action == skill::Action::Removed {
+            warn("a session that is open now may have been told to rely on the hooks: tell it to run \
+                 its own `saneha wait`, or start a new one");
+        }
+        return Ok(Some(removed));
     }
-    let Some(harness) = args.hooks else {
-        return Ok(None);
-    };
+    let harness = args.hooks.unwrap_or(hook::Harness::Claude);
     let path = settings::path(harness, home);
+    if args.hooks.is_none() {
+        if !path.parent().is_some_and(std::path::Path::is_dir) {
+            return Ok(None);
+        }
+        if config::load()?.hooks == Some(false) {
+            warn("the hooks were left out, as --no-hooks asked; --hooks puts them back");
+            return Ok(None);
+        }
+    }
     let binary = std::env::current_exe().context("could not work out where this binary is")?;
     let command = binary
         .to_str()
         .ok_or_else(|| anyhow!("{} cannot be written in JSON", binary.display()))?;
     let installed = settings::install(harness, &path, command, args.dry_run)?;
+    if args.hooks.is_some() {
+        remember_hooks(harness, true, args.dry_run)?;
+    }
     if settings::is_a_build(&binary) {
         warn(&format!(
             "the hooks run {command}, which is a Cargo build: the next build there changes what \
-             every session runs. Install the binary and run `init --hooks` with that one"
+             every session runs. Install the binary and run `init` with that one"
         ));
     }
     if harness == hook::Harness::Codex && installed.action != skill::Action::UpToDate {
@@ -1812,7 +1852,8 @@ fn say_if_behind(remote: &Remote) {
         .collect();
     if !behind.is_empty() {
         warn(&format!(
-            "the saneha pointer installed for {} is behind this binary; run: saneha init",
+            "the saneha pointer installed for {} is behind this binary; with the person's yes, since it also \
+             adds Claude Code's hooks, run: saneha init",
             behind.join(" and ")
         ));
     }
