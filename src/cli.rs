@@ -673,7 +673,8 @@ fn change_hooks(home: &std::path::Path, args: &InitArgs) -> Result<Option<settin
         remember_hooks(harness, false, args.dry_run)?;
         let removed = settings::remove(harness, &path, args.dry_run)?;
         if harness == hook::Harness::Claude && removed.action == skill::Action::Removed {
-            warn("a session that is open now was told to rely on the hooks: start it again");
+            warn("a session that is open now may have been told to rely on the hooks: tell it to run \
+                 its own `saneha wait`, or start a new one");
         }
         return Ok(Some(removed));
     }

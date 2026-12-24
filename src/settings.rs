@@ -100,8 +100,11 @@ pub fn install(harness: Harness, path: &Path, command: &str, dry_run: bool) -> R
         (true, None) => Action::Installed,
         (true, Some(_)) => Action::Updated,
     };
-    if changed && !dry_run {
-        save(path, &settings)?;
+    if changed {
+        may_be_written(path)?;
+        if !dry_run {
+            save(path, &settings)?;
+        }
     }
     Ok(Installed {
         path: path.to_path_buf(),
@@ -120,8 +123,11 @@ pub fn remove(harness: Harness, path: &Path, dry_run: bool) -> Result<Installed>
     let mut settings = read(path)?.unwrap_or_else(|| json!({}));
     let changed =
         strip(harness, &mut settings).with_context(|| format!("{shown} was left alone"))?;
-    if changed && !dry_run {
-        save(path, &settings)?;
+    if changed {
+        may_be_written(path)?;
+        if !dry_run {
+            save(path, &settings)?;
+        }
     }
     Ok(Installed {
         path: path.to_path_buf(),
@@ -151,10 +157,11 @@ fn read(path: &Path) -> Result<Option<Value>> {
         .with_context(|| format!("{shown} is not valid JSON, so it was left alone"))
 }
 
-fn save(path: &Path, settings: &Value) -> Result<()> {
+/// Refuses a link to nothing and a read-only file. A rename would get past
+/// both, and each is somebody saying that this file is kept from somewhere else
+/// or is not to be changed.
+fn may_be_written(path: &Path) -> Result<()> {
     let shown = path.display();
-    // A rename would get past both, and each is somebody saying that this file
-    // is kept from somewhere else or is not to be changed.
     if path.is_symlink() && !path.exists() {
         return Err(anyhow!(
             "{shown} is a link to a file that is not there, so it was left alone"
@@ -163,6 +170,10 @@ fn save(path: &Path, settings: &Value) -> Result<()> {
     if std::fs::metadata(path).is_ok_and(|file| file.permissions().readonly()) {
         return Err(anyhow!("{shown} is read-only, so it was left alone"));
     }
+    Ok(())
+}
+
+fn save(path: &Path, settings: &Value) -> Result<()> {
     write(
         path,
         &format!("{}\n", serde_json::to_string_pretty(settings)?),
@@ -627,6 +638,7 @@ mod tests {
         let (directory, path) = directory();
         std::fs::write(&path, "{}").expect("seed");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).expect("mode");
+        install(Harness::Claude, &path, BINARY, true).expect_err("so says a dry run");
         let refused = install(Harness::Claude, &path, BINARY, false).expect_err("read-only");
         assert!(refused.to_string().contains("read-only"), "{refused}");
         assert_eq!(std::fs::read_to_string(&path).expect("read"), "{}");

@@ -33,7 +33,8 @@ more than a day stops being woken until somebody speaks to it.
 Code is older than 2.1.139, run `saneha init` with this one now.** That Claude
 Code ignores part of the entry those wrote, and runs what the hook is given,
 tool output included, as shell commands. The entry is now one that every version
-reads the same way.
+reads the same way. An 0.8.0 binary does not know it: to go back, run
+`saneha init --no-hooks` with this one first.
 
 ### For the person
 
